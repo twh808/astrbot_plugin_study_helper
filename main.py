@@ -245,6 +245,7 @@ class StudyHelperPlugin(Star):
             "created_at": int(time.time()),
             "submitted": 0,
             "spent": 0.0,
+            "accounts": [],
         }
 
     async def _load_all(self) -> dict:
@@ -278,7 +279,24 @@ class StudyHelperPlugin(Star):
             user.setdefault("authorized", False)
             user.setdefault("submitted", 0)
             user.setdefault("spent", 0.0)
+            user.setdefault("accounts", [])
+        if not isinstance(user.get("accounts"), list):
+            user["accounts"] = []
+        cleaned = []
+        for name in user.get("accounts") or []:
+            name = str(name or "").strip()
+            if name and name not in cleaned:
+                cleaned.append(name)
+        user["accounts"] = cleaned
         return user
+
+    def _user_accounts(self, user: dict) -> list[str]:
+        """用户自己提交过的账号列表（普通用户只能查看 / 修改这些账号）。"""
+        accs = user.get("accounts")
+        if not isinstance(accs, list):
+            accs = []
+            user["accounts"] = accs
+        return [str(x).strip() for x in accs if str(x).strip()]
 
     # ---------------------------------------------------------------- 积分
     @staticmethod
@@ -361,14 +379,26 @@ class StudyHelperPlugin(Star):
         ])
 
     # ------------------------------------------------------------ 业务操作
-    async def _format_status(self, account: str | None) -> str:
+    async def _format_status(self, uid: str, account: str | None = None,
+                             user: dict | None = None) -> str:
+        uid = str(uid)
+        if user is None:
+            user = await self._user(uid)
+        is_admin = self._is_admin(uid)
+        owned = set(self._user_accounts(user))
         try:
             data = await asyncio.to_thread(self._client().state)
         except StudyError as exc:
             return f"❌ {exc}"
         accounts = data.get("accounts") or []
+        if not is_admin:
+            accounts = [a for a in accounts
+                        if str(a.get("username") or "").strip() in owned]
         if account:
-            acc = next((a for a in accounts if str(a.get("username")) == str(account)), None)
+            account = str(account).strip()
+            if not is_admin and account not in owned:
+                return f"❌ 无权查看账号 {account}：普通用户只能查看自己提交的账号"
+            acc = next((a for a in accounts if str(a.get("username")) == account), None)
             if not acc:
                 return f"❌ 学习助手里没有账号 {account}（可能还没提交成功）"
             lines = [
@@ -387,15 +417,26 @@ class StudyHelperPlugin(Star):
                 lines.append(f"更新时间：{acc.get('updated_at')}")
             return "\n".join(lines)
 
-        st = data.get("stats") or {}
+        if is_admin:
+            st = data.get("stats") or {}
+        else:
+            st = {
+                "total": len(accounts),
+                "done": sum(1 for a in accounts if a.get("status") == "done"),
+                "running": sum(1 for a in accounts if a.get("status") == "running"),
+                "pending": sum(1 for a in accounts if a.get("status") == "pending"),
+                "sleeping": sum(1 for a in accounts if a.get("status") == "sleeping"),
+                "stopped": sum(1 for a in accounts if a.get("status") == "stopped"),
+                "failed": sum(1 for a in accounts if a.get("status") == "failed"),
+            }
         lines = [
-            "📊 学习情况总览",
+            "📊 学习情况总览" + ("" if is_admin else "（仅显示你提交的账号）"),
             f"共 {st.get('total', 0)} 个账号：已完成 {st.get('done', 0)} · 进行中 {st.get('running', 0)}"
             f" · 待开始 {st.get('pending', 0)} · 休眠 {st.get('sleeping', 0)}"
             f" · 已停止 {st.get('stopped', 0)} · 失败 {st.get('failed', 0)}",
         ]
         if not accounts:
-            lines.append("（还没有账号）")
+            lines.append("（还没有账号）" if is_admin else "（你还没有提交过账号）")
             return "\n".join(lines)
         lines.append("")
         lines.append("查看单个账号详情：学习查询 账号")
@@ -500,6 +541,12 @@ class StudyHelperPlugin(Star):
                 user = await self._user(uid)
                 balance = self._charge(user, cost)
                 user["submitted"] = int(user.get("submitted") or 0) + billable
+                owned = self._user_accounts(user)
+                for uname, _pwd in pairs:
+                    uname = str(uname).strip()
+                    if uname and uname not in owned:
+                        owned.append(uname)
+                user["accounts"] = owned
                 await self._save_all()
 
         lines = []
@@ -520,7 +567,15 @@ class StudyHelperPlugin(Star):
             lines.append("学习会自动开始。发送「学习查询」查看进度。")
         return "\n".join(lines)
 
-    async def _do_change_password(self, account: str, new_password: str) -> str:
+    async def _do_change_password(self, uid: str, account: str, new_password: str) -> str:
+        uid = str(uid)
+        account = str(account).strip()
+        async with self._lock:
+            user = await self._user(uid)
+            if not self._allowed(uid, user):
+                return self._deny_msg(uid)
+            if not self._is_admin(uid) and account not in set(self._user_accounts(user)):
+                return f"❌ 无权修改账号 {account}：普通用户只能修改自己提交的账号"
         try:
             res = await asyncio.to_thread(self._client().change_password, account, new_password)
         except StudyError as exc:
@@ -529,6 +584,17 @@ class StudyHelperPlugin(Star):
         if res.get("requeued"):
             msg += "\n该账号之前未完成，已重新排队开始学习。"
         return msg
+
+    async def _menu_after_submit(self, uid: str) -> str | None:
+        """提交完成后恢复主菜单状态，返回主菜单文案；已无权限则返回 None。"""
+        uid = str(uid)
+        async with self._lock:
+            user = await self._user(uid)
+            if not self._allowed(uid, user):
+                self.states.pop(uid, None)
+                return None
+            self._set_state(uid, menu="main")
+            return self._menu_text(user)
 
     # ------------------------------------------------------------- 菜单入口
     @filter.command("学习")
@@ -570,7 +636,7 @@ class StudyHelperPlugin(Star):
                 self._set_state(uid, menu="main", step="change_pwd")
                 yield event.plain_result("🔑 请输入「账号 新密码」（例如 13800001111 新密码456），输入 0 取消")
             elif text == "4":
-                result = await self._format_status(None)
+                result = await self._format_status(uid, None, user)
                 st["step"] = None
                 st["ts"] = time.time()
                 yield event.plain_result(result)
@@ -845,8 +911,11 @@ class StudyHelperPlugin(Star):
         if submit_pairs:
             yield event.plain_result("⏳ 正在提交并核对账号密码，请稍候…")
             yield event.plain_result(await self._do_submit(uid, submit_pairs))
+            menu = await self._menu_after_submit(uid)
+            if menu:
+                yield event.plain_result(menu)
         elif change_pwd:
-            yield event.plain_result(await self._do_change_password(*change_pwd))
+            yield event.plain_result(await self._do_change_password(uid, *change_pwd))
         elif admin_action:
             kind = admin_action[0]
             if kind == "auth":
@@ -886,6 +955,9 @@ class StudyHelperPlugin(Star):
             pairs = parsed
         yield event.plain_result("⏳ 正在提交并核对账号密码，请稍候…")
         yield event.plain_result(await self._do_submit(uid, pairs))
+        menu = await self._menu_after_submit(uid)
+        if menu:
+            yield event.plain_result(menu)
 
     @filter.regex(r"(?s)^学习批量(?:\s+.*)?$")
     async def cmd_batch(self, event: AstrMessageEvent):
@@ -939,7 +1011,7 @@ class StudyHelperPlugin(Star):
                 yield event.plain_result("❌ 格式：学习改密 账号 新密码")
                 return
             self.states.pop(uid, None)
-            yield event.plain_result(await self._do_change_password(parts[0].strip(), parts[1].strip()))
+        yield event.plain_result(await self._do_change_password(uid, parts[0].strip(), parts[1].strip()))
 
     @filter.regex(r"^学习查询(?:\s+.*)?$")
     async def cmd_query(self, event: AstrMessageEvent):
@@ -951,7 +1023,7 @@ class StudyHelperPlugin(Star):
         if not self._allowed(uid, user):
             yield event.plain_result(self._deny_msg(uid))
             return
-        yield event.plain_result(await self._format_status(arg or None))
+        yield event.plain_result(await self._format_status(uid, arg or None, user))
 
     @filter.regex(r"^学习积分$")
     async def cmd_credits(self, event: AstrMessageEvent):
