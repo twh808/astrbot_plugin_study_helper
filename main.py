@@ -5,7 +5,8 @@
 把培训学习账号提交到「全员培训 · 学习助手」网页版（Docker），并带授权与积分计费：
   · 提交账号（单个 / 批量，每行一个「账号 密码」）
   · 修改指定账号密码
-  · 查询学习情况（全部 / 指定账号）
+  · 查询学习情况（分页总览：管理员可查全部账号，普通用户仅自己提交的账号）
+  · 查询指定账号学习情况（管理员可查任意账号，普通用户仅自己提交的账号）
   · 查询积分余额
   · 管理员：授权 / 取消授权 / 加分 / 扣分 / 设分 / 用户列表
 
@@ -26,17 +27,20 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.5.0"
 KV_KEY = "study_helper_data_v1"
+STATUS_PAGE_SIZE = 20
 
 STATUS_TEXT = {
     "pending": "待开始",
+    "checking": "校验中",
     "running": "正在进行",
     "done": "已完成",
     "failed": "失败",
     "sleeping": "休眠中",
     "stopped": "已停止",
 }
+ACCOUNT_RE = re.compile(r"^[0-9A-Za-z_.@\-]{3,60}$")
 
 
 class StudyError(Exception):
@@ -355,7 +359,8 @@ class StudyHelperPlugin(Star):
                              "data": data or {}}
 
     # ---------------------------------------------------------------- 文案
-    def _menu_text(self, user: dict) -> str:
+    def _menu_text(self, user: dict, uid: str = "") -> str:
+        is_admin = self._is_admin(uid) if uid else False
         return "\n".join([
             "📚 学习助手 · 主菜单",
             f"💰 积分余额：{self._fmt(self._credits(user))} 分（每账号 {self.cost_per_account:.2f} 分）",
@@ -363,8 +368,9 @@ class StudyHelperPlugin(Star):
             "1️⃣ 提交账号",
             "2️⃣ 批量提交",
             "3️⃣ 修改指定账号密码",
-            "4️⃣ 查询学习情况",
-            "5️⃣ 查询积分余额",
+            "4️⃣ 查询学习情况" + ("（全部账号）" if is_admin else "（我的账号）"),
+            "5️⃣ 查询指定账号学习情况",
+            "6️⃣ 查询积分余额",
             "0️⃣ 退出",
         ])
 
@@ -379,13 +385,18 @@ class StudyHelperPlugin(Star):
         ])
 
     # ------------------------------------------------------------ 业务操作
-    async def _format_status(self, uid: str, account: str | None = None,
-                             user: dict | None = None) -> str:
+    async def _format_account_detail(self, uid: str, account: str,
+                                     user: dict | None = None) -> str:
         uid = str(uid)
         if user is None:
             user = await self._user(uid)
+        account = str(account or "").strip()
+        if not account:
+            return "❌ 请提供要查询的账号"
         is_admin = self._is_admin(uid)
         owned = set(self._user_accounts(user))
+        if not is_admin and account not in owned:
+            return f"❌ 无权查看账号 {account}：普通用户只能查询自己提交的账号"
         try:
             data = await asyncio.to_thread(self._client().state)
         except StudyError as exc:
@@ -394,61 +405,105 @@ class StudyHelperPlugin(Star):
         if not is_admin:
             accounts = [a for a in accounts
                         if str(a.get("username") or "").strip() in owned]
-        if account:
-            account = str(account).strip()
-            if not is_admin and account not in owned:
-                return f"❌ 无权查看账号 {account}：普通用户只能查看自己提交的账号"
-            acc = next((a for a in accounts if str(a.get("username")) == account), None)
-            if not acc:
-                return f"❌ 学习助手里没有账号 {account}（可能还没提交成功）"
-            lines = [
-                f"📖 学习情况 · {acc.get('username')}",
-                f"状态：{STATUS_TEXT.get(acc.get('status'), acc.get('status'))}",
-            ]
-            if acc.get("verdict"):
-                lines.append(f"结论：{acc.get('verdict')}")
-            if acc.get("progress"):
-                lines.append(f"进度：{acc.get('progress')}")
-            if acc.get("detail"):
-                lines.append(f"说明：{acc.get('detail')}")
-            if acc.get("projectId"):
-                lines.append(f"培训项目：{acc.get('projectId')}")
-            if acc.get("updated_at"):
-                lines.append(f"更新时间：{acc.get('updated_at')}")
-            return "\n".join(lines)
+        acc = next((a for a in accounts if str(a.get("username")) == account), None)
+        if not acc:
+            return f"❌ 学习助手里没有账号 {account}（可能还没提交成功）"
+        lines = [
+            f"📖 学习情况 · {acc.get('username')}",
+            f"状态：{STATUS_TEXT.get(acc.get('status'), acc.get('status'))}",
+        ]
+        if acc.get("verdict"):
+            lines.append(f"结论：{acc.get('verdict')}")
+        if acc.get("progress"):
+            lines.append(f"进度：{acc.get('progress')}")
+        if acc.get("detail"):
+            lines.append(f"说明：{acc.get('detail')}")
+        if acc.get("jx_check"):
+            lines.append(f"江西：{acc.get('jx_check')}")
+        if acc.get("nat_check"):
+            lines.append(f"国家：{acc.get('nat_check')}")
+        if acc.get("projectId"):
+            lines.append(f"培训项目：{acc.get('projectId')}")
+        if acc.get("updated_at"):
+            lines.append(f"更新时间：{acc.get('updated_at')}")
+        return "\n".join(lines)
 
+    async def _format_overview(self, uid: str, user: dict, page: int = 1):
+        """分页的总览。返回 (文案, 当前页, 总页数)；普通用户只统计/显示自己提交的账号。"""
+        uid = str(uid)
+        is_admin = self._is_admin(uid)
+        owned = set(self._user_accounts(user))
+        try:
+            data = await asyncio.to_thread(self._client().state)
+        except StudyError as exc:
+            return f"❌ {exc}", 1, 1
+        accounts = data.get("accounts") or []
+        if not is_admin:
+            accounts = [a for a in accounts
+                        if str(a.get("username") or "").strip() in owned]
         if is_admin:
             st = data.get("stats") or {}
+            title = "📊 全部账号学习情况总览（管理员）"
         else:
             st = {
                 "total": len(accounts),
                 "done": sum(1 for a in accounts if a.get("status") == "done"),
                 "running": sum(1 for a in accounts if a.get("status") == "running"),
                 "pending": sum(1 for a in accounts if a.get("status") == "pending"),
+                "checking": sum(1 for a in accounts if a.get("status") == "checking"),
                 "sleeping": sum(1 for a in accounts if a.get("status") == "sleeping"),
                 "stopped": sum(1 for a in accounts if a.get("status") == "stopped"),
                 "failed": sum(1 for a in accounts if a.get("status") == "failed"),
             }
+            title = "📊 我的学习情况总览（仅显示你提交的账号）"
         lines = [
-            "📊 学习情况总览" + ("" if is_admin else "（仅显示你提交的账号）"),
+            title,
             f"共 {st.get('total', 0)} 个账号：已完成 {st.get('done', 0)} · 进行中 {st.get('running', 0)}"
-            f" · 待开始 {st.get('pending', 0)} · 休眠 {st.get('sleeping', 0)}"
-            f" · 已停止 {st.get('stopped', 0)} · 失败 {st.get('failed', 0)}",
+            f" · 待开始 {st.get('pending', 0)} · 校验中 {st.get('checking', 0)}"
+            f" · 休眠 {st.get('sleeping', 0)} · 已停止 {st.get('stopped', 0)} · 失败 {st.get('failed', 0)}",
         ]
         if not accounts:
             lines.append("（还没有账号）" if is_admin else "（你还没有提交过账号）")
-            return "\n".join(lines)
+            return "\n".join(lines), 1, 1
+        total_accounts = len(accounts)
+        total_pages = max(1, (total_accounts + STATUS_PAGE_SIZE - 1) // STATUS_PAGE_SIZE)
+        try:
+            page = int(page)
+        except (TypeError, ValueError):
+            page = 1
+        page = max(1, min(page, total_pages))
+        start = (page - 1) * STATUS_PAGE_SIZE
+        end = start + STATUS_PAGE_SIZE
         lines.append("")
-        lines.append("查看单个账号详情：学习查询 账号")
-        for i, acc in enumerate(accounts[:40], 1):
+        for i, acc in enumerate(accounts[start:end], start + 1):
             stat = STATUS_TEXT.get(acc.get("status"), acc.get("status"))
             prog = str(acc.get("progress") or "")
             if len(prog) > 26:
                 prog = prog[:26] + "…"
             lines.append(f"{i}. {acc.get('username')} · {stat}" + (f" · {prog}" if prog else ""))
-        if len(accounts) > 40:
-            lines.append(f"… 还有 {len(accounts) - 40} 个账号未显示")
-        return "\n".join(lines)
+        lines.append("")
+        if total_pages > 1:
+            lines.append(f"— 第 {page}/{total_pages} 页（每页 {STATUS_PAGE_SIZE} 个，共 {total_accounts} 个）—")
+            if page >= total_pages:
+                lines.append("已经是最后一页；回复「上一页」返回，发送 0 返回主菜单")
+            elif page <= 1:
+                lines.append("回复「下一页」查看后面的账号，发送 0 返回主菜单")
+            else:
+                lines.append("回复「下一页」/「上一页」翻页，发送 0 返回主菜单")
+            lines.append("也可以直接发送要查询的账号查看详情")
+        else:
+            lines.append("查看单个账号详情：发送「学习查询 账号」，或发送「学习」→ 5️⃣ 查询指定账号学习情况")
+        return "\n".join(lines), page, total_pages
+
+    async def _format_status(self, uid: str, account: str | None = None,
+                             user: dict | None = None, page: int = 1) -> str:
+        uid = str(uid)
+        if user is None:
+            user = await self._user(uid)
+        if account:
+            return await self._format_account_detail(uid, account, user)
+        text, _page, _total = await self._format_overview(uid, user, page)
+        return text
 
     def _credit_check(self, user: dict, count: int) -> str:
         rate = self.cost_per_account
@@ -594,7 +649,7 @@ class StudyHelperPlugin(Star):
                 self.states.pop(uid, None)
                 return None
             self._set_state(uid, menu="main")
-            return self._menu_text(user)
+            return self._menu_text(user, uid)
 
     # ------------------------------------------------------------- 菜单入口
     @filter.command("学习")
@@ -606,7 +661,7 @@ class StudyHelperPlugin(Star):
                 yield event.plain_result(self._deny_msg(uid))
                 return
             self._set_state(uid, menu="main")
-            yield event.plain_result(self._menu_text(user))
+            yield event.plain_result(self._menu_text(user, uid))
 
     @filter.regex(r"^\d+$")
     async def on_menu_number(self, event: AstrMessageEvent):
@@ -636,16 +691,23 @@ class StudyHelperPlugin(Star):
                 self._set_state(uid, menu="main", step="change_pwd")
                 yield event.plain_result("🔑 请输入「账号 新密码」（例如 13800001111 新密码456），输入 0 取消")
             elif text == "4":
-                result = await self._format_status(uid, None, user)
-                st["step"] = None
-                st["ts"] = time.time()
+                result, page, total_pages = await self._format_overview(uid, user, 1)
+                if total_pages > 1:
+                    self._set_state(uid, menu="main", step="status_page",
+                                    data={"page": page, "total_pages": total_pages})
+                else:
+                    st["step"] = None
+                    st["ts"] = time.time()
                 yield event.plain_result(result)
             elif text == "5":
+                self._set_state(uid, menu="main", step="query_account")
+                yield event.plain_result("🔎 请输入要查询的账号（例如 13800001111），输入 0 取消")
+            elif text == "6":
                 st["step"] = None
                 st["ts"] = time.time()
                 yield event.plain_result(self._credits_text(user))
             else:
-                yield event.plain_result("❌ 没有这个选项，请回复 0-5")
+                yield event.plain_result("❌ 没有这个选项，请回复 0-6")
 
     @filter.regex(r"^\d+$")
     async def on_admin_number(self, event: AstrMessageEvent):
@@ -728,6 +790,19 @@ class StudyHelperPlugin(Star):
         if not st or not st.get("step"):
             return
         step = st.get("step")
+        # 查询类步骤：0 / 取消 / 返回 回到主菜单（不是直接退出整个菜单）
+        if step in ("status_page", "query_account") and text.lower() in (
+                "0", "取消", "q", "返回", "退出", "返回主菜单"):
+            async with self._lock:
+                user = await self._user(uid)
+                if not self._allowed(uid, user):
+                    self.states.pop(uid, None)
+                    yield event.plain_result(self._deny_msg(uid))
+                    return
+                self._set_state(uid, menu="main")
+                menu = self._menu_text(user, uid)
+            yield event.plain_result(menu)
+            return
         # 修改积分步骤里 0 是有效积分（清零），不能当成取消
         if text in ("0", "取消", "q", "Q") and not (str(step) == "admin_set_value" and text == "0"):
             if str(step).startswith("admin_") and self._is_admin(uid):
@@ -742,6 +817,8 @@ class StudyHelperPlugin(Star):
         submit_pairs = None
         change_pwd = None
         admin_action = None
+        overview_page = None
+        query_account = None
         async with self._lock:
             user = await self._user(uid)
             if not self._allowed(uid, user):
@@ -749,7 +826,34 @@ class StudyHelperPlugin(Star):
                 yield event.plain_result(self._deny_msg(uid))
                 return
 
-            if step == "submit_one":
+            if step == "query_account":
+                account = text.strip()
+                if not ACCOUNT_RE.fullmatch(account):
+                    yield event.plain_result("❌ 账号格式不对，请发送要查询的账号（例如 13800001111），输入 0 取消")
+                    return
+                st["step"] = None
+                st["ts"] = time.time()
+                query_account = account
+
+            elif step == "status_page":
+                low = text.strip().lower()
+                data_state = st.get("data") or {}
+                cur_page = int(data_state.get("page") or 1)
+                if low in ("下一页", "下页", "n", "next", "下一頁"):
+                    overview_page = cur_page + 1
+                elif low in ("上一页", "上页", "p", "prev", "上一頁"):
+                    overview_page = max(1, cur_page - 1)
+                elif ACCOUNT_RE.fullmatch(text.strip()):
+                    # 在分页列表里直接输入账号，也能查这个账号的完整情况
+                    st["step"] = None
+                    st["ts"] = time.time()
+                    query_account = text.strip()
+                else:
+                    yield event.plain_result(
+                        "❌ 没有看懂。回复「下一页」/「上一页」翻页，直接发送要查询的账号查看详情，发送 0 返回主菜单")
+                    return
+
+            elif step == "submit_one":
                 pairs, _invalid = parse_account_lines(text)
                 if not pairs:
                     yield event.plain_result("❌ 格式不对，请发送：账号 密码（例如 13800001111 密码123）")
@@ -908,6 +1012,25 @@ class StudyHelperPlugin(Star):
                     st["ts"] = time.time()
                     admin_action = ("credit", op, target, amount)
 
+        if overview_page is not None:
+            async with self._lock:
+                user = await self._user(uid)
+                if not self._allowed(uid, user):
+                    self.states.pop(uid, None)
+                    yield event.plain_result(self._deny_msg(uid))
+                    return
+            text_page, page, total_pages = await self._format_overview(uid, user, overview_page)
+            if total_pages > 1:
+                self._set_state(uid, menu="main", step="status_page",
+                                data={"page": page, "total_pages": total_pages})
+            else:
+                cur = self._get_state(uid)
+                if cur:
+                    cur["step"] = None
+                    cur["ts"] = time.time()
+            yield event.plain_result(text_page)
+            return
+
         if submit_pairs:
             yield event.plain_result("⏳ 正在提交并核对账号密码，请稍候…")
             yield event.plain_result(await self._do_submit(uid, submit_pairs))
@@ -916,6 +1039,8 @@ class StudyHelperPlugin(Star):
                 yield event.plain_result(menu)
         elif change_pwd:
             yield event.plain_result(await self._do_change_password(uid, *change_pwd))
+        elif query_account:
+            yield event.plain_result(await self._format_account_detail(uid, query_account, user))
         elif admin_action:
             kind = admin_action[0]
             if kind == "auth":
@@ -1020,10 +1145,17 @@ class StudyHelperPlugin(Star):
         arg = text[len("学习查询"):].strip()
         async with self._lock:
             user = await self._user(uid)
-        if not self._allowed(uid, user):
-            yield event.plain_result(self._deny_msg(uid))
+            if not self._allowed(uid, user):
+                yield event.plain_result(self._deny_msg(uid))
+                return
+        if arg:
+            yield event.plain_result(await self._format_account_detail(uid, arg, user))
             return
-        yield event.plain_result(await self._format_status(uid, arg or None, user))
+        result, page, total_pages = await self._format_overview(uid, user, 1)
+        if total_pages > 1:
+            self._set_state(uid, menu="main", step="status_page",
+                            data={"page": page, "total_pages": total_pages})
+        yield event.plain_result(result)
 
     @filter.regex(r"^学习积分$")
     async def cmd_credits(self, event: AstrMessageEvent):
