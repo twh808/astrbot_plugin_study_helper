@@ -26,7 +26,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.1.1"
+PLUGIN_VERSION = "1.2.0"
 KV_KEY = "study_helper_data_v1"
 
 STATUS_TEXT = {
@@ -576,6 +576,44 @@ class StudyHelperPlugin(Star):
             else:
                 yield event.plain_result("❌ 没有这个选项，请回复 0-5")
 
+    @filter.regex(r"^\d+$")
+    async def on_admin_number(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        st = self._get_state(uid)
+        if not st or st.get("menu") != "admin" or st.get("step"):
+            return
+        setattr(event, "_study_menu_choice_processed", True)
+        text = (event.message_str or "").strip()
+        if not self._is_admin(uid):
+            self.states.pop(uid, None)
+            yield event.plain_result("⛔ 仅管理员可用。")
+            return
+        if text == "0":
+            self.states.pop(uid, None)
+            yield event.plain_result("👋 已退出管理面板")
+        elif text == "1":
+            self._set_state(uid, menu="admin", step="admin_auth")
+            yield event.plain_result("👤 请输入要授权的「QQ号 初始积分」（例如 123456789 10），初始积分可不填，输入 0 取消")
+        elif text == "2":
+            self._set_state(uid, menu="admin", step="admin_revoke")
+            yield event.plain_result("👤 请输入要取消授权的 QQ 号（例如 123456789），输入 0 取消")
+        elif text == "3":
+            self._set_state(uid, menu="admin", step="admin_add")
+            yield event.plain_result("➕ 请输入「QQ号 数量」（例如 123456789 5），输入 0 取消")
+        elif text == "4":
+            self._set_state(uid, menu="admin", step="admin_sub")
+            yield event.plain_result("➖ 请输入「QQ号 数量」（例如 123456789 5），输入 0 取消")
+        elif text == "5":
+            self._set_state(uid, menu="admin", step="admin_set")
+            yield event.plain_result("💰 请输入「QQ号 数量」（例如 123456789 10，-1 表示无限），输入 0 取消")
+        elif text == "6":
+            st["step"] = None
+            st["ts"] = time.time()
+            yield event.plain_result(await self._admin_users_text())
+            yield event.plain_result(await self._admin_menu_text())
+        else:
+            yield event.plain_result("❌ 没有这个选项，请回复 0-6")
+
     # ------------------------------------------------------------ 交互输入
     @filter.regex(r"(?s)^.+$")
     async def on_step_input(self, event: AstrMessageEvent):
@@ -592,12 +630,18 @@ class StudyHelperPlugin(Star):
             return
         step = st.get("step")
         if text in ("0", "取消", "q", "Q"):
-            self.states.pop(uid, None)
-            yield event.plain_result("👋 已取消")
+            if str(step).startswith("admin_") and self._is_admin(uid):
+                self._set_state(uid, menu="admin", step=None)
+                yield event.plain_result("👋 已取消")
+                yield event.plain_result(await self._admin_menu_text())
+            else:
+                self.states.pop(uid, None)
+                yield event.plain_result("👋 已取消")
             return
 
         submit_pairs = None
         change_pwd = None
+        admin_action = None
         async with self._lock:
             user = await self._user(uid)
             if not self._allowed(uid, user):
@@ -667,11 +711,68 @@ class StudyHelperPlugin(Star):
                 st["ts"] = time.time()
                 change_pwd = (parts[0].strip(), parts[1].strip())
 
+            elif step in ("admin_auth", "admin_revoke", "admin_add", "admin_sub", "admin_set"):
+                if not self._is_admin(uid):
+                    self.states.pop(uid, None)
+                    yield event.plain_result("⛔ 仅管理员可用。")
+                    return
+                parts = text.split()
+                if step == "admin_auth":
+                    if not parts or len(parts) > 2 or not self._qq_re.fullmatch(parts[0]):
+                        yield event.plain_result("❌ 格式不对，请输入「QQ号 初始积分」，例如 123456789 10（初始积分可不填）")
+                        return
+                    add = 0.0
+                    if len(parts) == 2:
+                        try:
+                            add = float(parts[1])
+                        except ValueError:
+                            yield event.plain_result("❌ 初始积分必须是数字")
+                            return
+                    st["step"] = None
+                    st["ts"] = time.time()
+                    admin_action = ("auth", parts[0], add)
+                elif step == "admin_revoke":
+                    if len(parts) != 1 or not self._qq_re.fullmatch(parts[0]):
+                        yield event.plain_result("❌ 格式不对，请输入要取消授权的 QQ 号")
+                        return
+                    st["step"] = None
+                    st["ts"] = time.time()
+                    admin_action = ("revoke", parts[0])
+                else:
+                    if len(parts) != 2 or not self._qq_re.fullmatch(parts[0]):
+                        yield event.plain_result("❌ 格式不对，请输入「QQ号 数量」，例如 123456789 5")
+                        return
+                    try:
+                        amount = float(parts[1])
+                    except ValueError:
+                        yield event.plain_result("❌ 数量必须是数字")
+                        return
+                    if step in ("admin_add", "admin_sub") and amount <= 0:
+                        yield event.plain_result("❌ 数量必须大于 0")
+                        return
+                    if step == "admin_set" and amount != -1 and amount < 0:
+                        yield event.plain_result("❌ 设置积分只能填 0 或正数，-1 表示无限")
+                        return
+                    st["step"] = None
+                    st["ts"] = time.time()
+                    op = {"admin_add": "add", "admin_sub": "sub", "admin_set": "set"}[step]
+                    admin_action = ("credit", op, parts[0], amount)
+
         if submit_pairs:
             yield event.plain_result("⏳ 正在提交并核对账号密码，请稍候…")
             yield event.plain_result(await self._do_submit(uid, submit_pairs))
         elif change_pwd:
             yield event.plain_result(await self._do_change_password(*change_pwd))
+        elif admin_action:
+            kind = admin_action[0]
+            if kind == "auth":
+                result = await self._admin_do_authorize(admin_action[1], admin_action[2])
+            elif kind == "revoke":
+                result = await self._admin_do_revoke(admin_action[1])
+            else:
+                result = await self._admin_do_credit(admin_action[1], admin_action[2], admin_action[3])
+            yield event.plain_result(result)
+            yield event.plain_result(await self._admin_menu_text())
 
     # ------------------------------------------------------------ 快捷命令
     @filter.regex(r"^学习提交(?:\s+.*)?$")
@@ -779,12 +880,7 @@ class StudyHelperPlugin(Star):
         yield event.plain_result(self._credits_text(user))
 
     # ------------------------------------------------------------ 管理员命令
-    @filter.regex(r"^学习管理$")
-    async def cmd_admin_menu(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
-        if not self._is_admin(uid):
-            yield event.plain_result("⛔ 仅管理员可用。")
-            return
+    async def _admin_menu_text(self) -> str:
         async with self._lock:
             data = await self._load_all()
             users = data.get("users") or {}
@@ -795,34 +891,26 @@ class StudyHelperPlugin(Star):
                     c = _to_float(u.get("credits"))
                     if c > 0:
                         total += c
-            lines = [
-                "🛠 学习助手 · 管理面板",
-                f"用户数：{len(users)} ｜ 已授权：{auth_n} ｜ 积分合计：{total:.2f}",
-                f"当前计费：每提交 1 个账号扣 {self.cost_per_account:.2f} 分（在 AstrBot 插件配置项 cost_per_account 修改）",
-                f"学习助手地址：{self.api_base}",
-                "",
-                "管理员命令：",
-                "学习授权 QQ号 [初始积分]  — 授权用户（可同时加分）",
-                "学习取消授权 QQ号  — 取消授权",
-                "学习加分 QQ号 数量  — 增加积分",
-                "学习扣分 QQ号 数量  — 扣减积分",
-                "学习设分 QQ号 数量  — 设为指定积分（-1 为无限）",
-                "学习用户  — 查看所有用户",
-            ]
-            yield event.plain_result("\n".join(lines))
+        return "\n".join([
+            "🛠 学习助手 · 管理面板",
+            f"👥 用户：{len(users)} ｜ 已授权：{auth_n} ｜ 积分合计：{total:.2f}",
+            f"💰 当前计费：每账号 {self.cost_per_account:.2f} 分",
+            "",
+            "1️⃣ 授权用户",
+            "2️⃣ 取消授权",
+            "3️⃣ 增加积分",
+            "4️⃣ 扣除积分",
+            "5️⃣ 设置积分",
+            "6️⃣ 查看所有用户",
+            "0️⃣ 退出",
+        ])
 
-    @filter.regex(r"^学习用户$")
-    async def cmd_admin_users(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
-        if not self._is_admin(uid):
-            yield event.plain_result("⛔ 仅管理员可用。")
-            return
+    async def _admin_users_text(self) -> str:
         async with self._lock:
             data = await self._load_all()
             users = data.get("users") or {}
             if not users:
-                yield event.plain_result("📭 还没有用户记录。")
-                return
+                return "📭 还没有用户记录。"
             lines = [f"👥 用户列表（共 {len(users)} 个）"]
             for qq, u in users.items():
                 if not isinstance(u, dict):
@@ -830,7 +918,74 @@ class StudyHelperPlugin(Star):
                 lines.append(
                     f"{qq} · {'已授权' if u.get('authorized') else '未授权'} · "
                     f"积分 {self._fmt(u.get('credits'))} · 累计提交 {int(u.get('submitted') or 0)} 个")
-            yield event.plain_result("\n".join(lines))
+            return "\n".join(lines)
+
+    async def _admin_do_authorize(self, target: str, add: float) -> str:
+        async with self._lock:
+            data = await self._load_all()
+            user = data["users"].get(target)
+            if not isinstance(user, dict):
+                user = self._default_user()
+                user["authorized"] = False
+                user["credits"] = 0.0
+                data["users"][target] = user
+            user["authorized"] = True
+            if add:
+                cur = self._credits(user)
+                if cur != -1:
+                    user["credits"] = round(max(0.0, cur + add), 2)
+            await self._save_all()
+            return f"✅ 已授权 {target}，当前积分 {self._amount_text(user.get('credits'))}。"
+
+    async def _admin_do_revoke(self, target: str) -> str:
+        async with self._lock:
+            data = await self._load_all()
+            user = data["users"].get(target)
+            if not isinstance(user, dict):
+                return f"❌ 没有找到用户 {target}"
+            user["authorized"] = False
+            await self._save_all()
+            return f"✅ 已取消 {target} 的使用授权。"
+
+    async def _admin_do_credit(self, op: str, target: str, amount: float) -> str:
+        async with self._lock:
+            data = await self._load_all()
+            user = data["users"].get(target)
+            if not isinstance(user, dict):
+                if op == "set":
+                    user = self._default_user()
+                    user["authorized"] = False
+                    user["credits"] = 0.0
+                    data["users"][target] = user
+                else:
+                    return f"❌ 没有找到用户 {target}，请先用「学习授权 {target}」授权"
+            cur = self._credits(user)
+            if op == "set":
+                new = round(amount, 2)
+            elif op == "add":
+                new = -1 if cur == -1 else round(max(0.0, cur + amount), 2)
+            else:  # sub
+                new = -1 if cur == -1 else round(max(0.0, cur - amount), 2)
+            user["credits"] = new
+            await self._save_all()
+            return f"✅ 用户 {target} 当前积分：{self._amount_text(new)}"
+
+    @filter.regex(r"^学习管理$")
+    async def cmd_admin_menu(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        if not self._is_admin(uid):
+            yield event.plain_result("⛔ 仅管理员可用。")
+            return
+        self._set_state(uid, menu="admin")
+        yield event.plain_result(await self._admin_menu_text())
+
+    @filter.regex(r"^学习用户$")
+    async def cmd_admin_users(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        if not self._is_admin(uid):
+            yield event.plain_result("⛔ 仅管理员可用。")
+            return
+        yield event.plain_result(await self._admin_users_text())
 
     @staticmethod
     def _parse_qq_amount(arg: str):
@@ -858,22 +1013,7 @@ class StudyHelperPlugin(Star):
             except ValueError:
                 yield event.plain_result("❌ 初始积分必须是数字")
                 return
-        async with self._lock:
-            data = await self._load_all()
-            user = data["users"].get(target)
-            if not isinstance(user, dict):
-                user = self._default_user()
-                user["authorized"] = False
-                user["credits"] = 0.0
-                data["users"][target] = user
-            user["authorized"] = True
-            if add:
-                cur = self._credits(user)
-                if cur != -1:
-                    user["credits"] = round(max(0.0, cur + add), 2)
-            await self._save_all()
-            yield event.plain_result(
-                f"✅ 已授权 {target}，当前积分 {self._amount_text(user.get('credits'))}。")
+        yield event.plain_result(await self._admin_do_authorize(target, add))
 
     @filter.regex(r"^学习取消授权(?:\s+.*)?$")
     async def cmd_admin_revoke(self, event: AstrMessageEvent):
@@ -886,15 +1026,7 @@ class StudyHelperPlugin(Star):
         if not target or not self._qq_re.fullmatch(target):
             yield event.plain_result("❌ 格式：学习取消授权 QQ号")
             return
-        async with self._lock:
-            data = await self._load_all()
-            user = data["users"].get(target)
-            if not isinstance(user, dict):
-                yield event.plain_result(f"❌ 没有找到用户 {target}")
-                return
-            user["authorized"] = False
-            await self._save_all()
-            yield event.plain_result(f"✅ 已取消 {target} 的使用授权。")
+        yield event.plain_result(await self._admin_do_revoke(target))
 
     async def _admin_credit_op(self, event: AstrMessageEvent, op: str):
         uid = str(event.get_sender_id())
@@ -919,28 +1051,7 @@ class StudyHelperPlugin(Star):
         if op == "set" and amount != -1 and amount < 0:
             yield event.plain_result("❌ 设置积分只能填 0 或正数，-1 表示无限")
             return
-        async with self._lock:
-            data = await self._load_all()
-            user = data["users"].get(target)
-            if not isinstance(user, dict):
-                if op == "set":
-                    user = self._default_user()
-                    user["authorized"] = False
-                    user["credits"] = 0.0
-                    data["users"][target] = user
-                else:
-                    yield event.plain_result(f"❌ 没有找到用户 {target}，请先用「学习授权 {target}」授权")
-                    return
-            cur = self._credits(user)
-            if op == "set":
-                new = round(amount, 2)
-            elif op == "add":
-                new = -1 if cur == -1 else round(max(0.0, cur + amount), 2)
-            else:  # sub
-                new = -1 if cur == -1 else round(max(0.0, cur - amount), 2)
-            user["credits"] = new
-            await self._save_all()
-            yield event.plain_result(f"✅ 用户 {target} 当前积分：{self._amount_text(new)}")
+        yield event.plain_result(await self._admin_do_credit(op, target, amount))
 
     @filter.regex(r"^学习加分(?:\s+.*)?$")
     async def cmd_admin_add(self, event: AstrMessageEvent):
