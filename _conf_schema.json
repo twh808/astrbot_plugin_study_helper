@@ -1,0 +1,59 @@
+{
+    "study_api_base": {
+        "description": "学习助手服务地址",
+        "type": "string",
+        "default": "http://192.168.5.1:8000",
+        "hint": "Docker 部署的学习助手网页地址，不要以 / 结尾，例如 http://192.168.5.1:8000"
+    },
+    "study_admin_user": {
+        "description": "学习助手管理账号",
+        "type": "string",
+        "default": "admin",
+        "hint": "第一次打开学习助手网页时设置的管理员账号"
+    },
+    "study_admin_password": {
+        "description": "学习助手管理密码",
+        "type": "string",
+        "default": "",
+        "hint": "学习助手网页的管理员密码（忘记可在容器里执行 python reset_admin.py 重置）"
+    },
+    "cost_per_account": {
+        "description": "每提交一个账号扣除的积分",
+        "type": "float",
+        "default": 1.5,
+        "hint": "按服务器实际受理的账号数（新增 + 重新排队）扣费；重复提交被跳过的不扣"
+    },
+    "default_credits": {
+        "description": "新用户默认积分",
+        "type": "float",
+        "default": 0,
+        "hint": "用户第一次使用时获得的初始积分"
+    },
+    "default_authorized": {
+        "description": "新用户是否默认已授权",
+        "type": "bool",
+        "default": false,
+        "hint": "关闭时新用户需要管理员发送「学习授权 QQ号 [积分]」才能使用"
+    },
+    "admin_qq": {
+        "description": "管理员 QQ 号列表",
+        "type": "list",
+        "items": {
+            "type": "string"
+        },
+        "default": [],
+        "hint": "填写多个 QQ 号，例如 [\"123456\", \"789012\"]；管理员可使用授权、加分、扣分、设分、用户列表等命令"
+    },
+    "menu_timeout": {
+        "description": "菜单交互超时时间（秒）",
+        "type": "int",
+        "default": 300,
+        "hint": "回复数字进入菜单后，多久无操作自动退出"
+    },
+    "request_timeout": {
+        "description": "请求学习助手的超时时间（秒）",
+        "type": "int",
+        "default": 20,
+        "hint": "连接学习助手服务的 HTTP 超时"
+    }
+}

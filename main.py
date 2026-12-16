@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""学习助手 · AstrBot 插件
+
+把培训学习账号提交到「全员培训 · 学习助手」网页版（Docker），并带授权与积分计费：
+  · 提交账号（单个 / 批量，每行一个「账号 密码」）
+  · 修改指定账号密码
+  · 查询学习情况（全部 / 指定账号）
+  · 查询积分余额
+  · 管理员：授权 / 取消授权 / 加分 / 扣分 / 设分 / 用户列表
+
+计费：每提交成功 1 个账号扣 cost_per_account 个积分（默认 1.5，可在 AstrBot WebUI 插件配置里改）；
+      重复提交被服务器跳过（已在排队 / 运行 / 休眠中）的不扣分。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+
+import requests
+
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.star import Context, Star
+
+PLUGIN_VERSION = "1.0.0"
+KV_KEY = "study_helper_data_v1"
+
+STATUS_TEXT = {
+    "pending": "待开始",
+    "running": "正在进行",
+    "done": "已完成",
+    "failed": "失败",
+    "sleeping": "休眠中",
+    "stopped": "已停止",
+}
+
+
+class StudyError(Exception):
+    """调用学习助手接口失败（消息直接给用户看）。"""
+
+
+class StudyClient:
+    """学习助手网页版 HTTP 客户端：cookie 会话，遇到 401 自动登录重试一次。"""
+
+    def __init__(self, base: str, username: str, password: str, timeout: float = 20):
+        self.base = str(base or "").strip().rstrip("/")
+        self.username = str(username or "").strip()
+        self.password = str(password or "")
+        self.timeout = timeout
+        self.session = requests.Session()
+
+    @staticmethod
+    def _json(resp):
+        try:
+            return resp.json()
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def login(self):
+        if not self.base:
+            raise StudyError("插件还没配置「学习助手服务地址」(study_api_base)")
+        if not self.username or not self.password:
+            raise StudyError("插件还没配置学习助手的管理账号/密码（study_admin_user / study_admin_password）")
+        try:
+            resp = self.session.post(
+                self.base + "/api/login",
+                json={"username": self.username, "password": self.password},
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise StudyError(f"连接学习助手失败：{exc}") from exc
+        data = self._json(resp)
+        if resp.status_code != 200 or not data.get("ok"):
+            msg = data.get("message") or f"HTTP {resp.status_code}"
+            if data.get("need_setup"):
+                msg = "学习助手还没设置管理员账号，请先打开网页完成首次设置"
+            raise StudyError(f"登录学习助手失败：{msg}")
+
+    def _request(self, method: str, path: str, *, json_body=None, retry_login: bool = True):
+        if not self.base:
+            raise StudyError("插件还没配置「学习助手服务地址」(study_api_base)")
+        try:
+            resp = self.session.request(method, self.base + path, json=json_body,
+                                        timeout=self.timeout)
+        except requests.RequestException as exc:
+            raise StudyError(f"连接学习助手失败：{exc}") from exc
+        if resp.status_code == 401 and retry_login:
+            data = self._json(resp)
+            if data.get("need_setup"):
+                raise StudyError("学习助手还没设置管理员账号，请先打开网页完成首次设置")
+            self.login()
+            return self._request(method, path, json_body=json_body, retry_login=False)
+        return resp
+
+    def state(self) -> dict:
+        resp = self._request("GET", "/api/state")
+        data = self._json(resp)
+        if resp.status_code != 200:
+            raise StudyError(data.get("message") or f"查询失败（HTTP {resp.status_code}）")
+        return data
+
+    def add_accounts(self, text: str) -> dict:
+        resp = self._request("POST", "/api/accounts/text", json_body={"text": text})
+        data = self._json(resp)
+        if resp.status_code != 200 or not data.get("ok"):
+            raise StudyError(data.get("message") or f"提交失败（HTTP {resp.status_code}）")
+        return data
+
+    def change_password(self, username: str, password: str) -> dict:
+        resp = self._request("POST", "/api/accounts/password",
+                             json_body={"username": username, "password": password})
+        data = self._json(resp)
+        if resp.status_code != 200 or not data.get("ok"):
+            raise StudyError(data.get("message") or f"修改密码失败（HTTP {resp.status_code}）")
+        return data
+
+
+def _to_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_account_lines(text: str):
+    """每行一个「账号 密码」。返回 (pairs, invalid_lines)；重复账号只保留第一条。"""
+    pairs: list[tuple[str, str]] = []
+    invalid: list[str] = []
+    seen: set[str] = set()
+    for raw in str(text or "").splitlines():
+        line = raw.replace("\ufeff", "").strip()
+        if not line:
+            continue
+        cells = None
+        for sep in ("----", "|"):
+            if sep in line:
+                cells = [c.strip() for c in line.split(sep, 1)]
+                break
+        if cells is None:
+            for sep in ("：", ":"):
+                if line.count(sep) == 1 and " " not in line.split(sep, 1)[0].strip():
+                    cells = [c.strip() for c in line.split(sep, 1)]
+                    break
+        if cells is None:
+            cells = [c.strip() for c in line.split(None, 1)]
+        if len(cells) < 2 or not cells[0] or not cells[1]:
+            invalid.append(raw.strip())
+            continue
+        user, pwd = cells[0].strip(), cells[1].strip()
+        if user in seen:
+            continue
+        seen.add(user)
+        pairs.append((user, pwd))
+    return pairs, invalid
+
+
+class StudyHelperPlugin(Star):
+    def __init__(self, context: Context, config: dict = None):
+        super().__init__(context)
+        self.config = config or {}
+        self.states: dict[str, dict] = {}
+        self._lock = asyncio.Lock()
+        self._cache: dict | None = None
+        self._qq_re = re.compile(r"^\d{4,20}$")
+
+    # ------------------------------------------------------------------ 配置
+    def _cfg(self, key: str, default=None):
+        try:
+            value = self.config.get(key, default)
+        except AttributeError:
+            return default
+        if value is None or value == "":
+            return default
+        return value
+
+    @property
+    def api_base(self) -> str:
+        return str(self._cfg("study_api_base", "http://127.0.0.1:8000")).strip().rstrip("/")
+
+    @property
+    def admin_qq(self) -> set[str]:
+        raw = self._cfg("admin_qq", [])
+        if isinstance(raw, str):
+            raw = re.split(r"[,，\s]+", raw)
+        return {str(x).strip() for x in (raw or []) if str(x).strip()}
+
+    @property
+    def cost_per_account(self) -> float:
+        try:
+            return max(0.0, float(self._cfg("cost_per_account", 1.5)))
+        except (TypeError, ValueError):
+            return 1.5
+
+    @property
+    def menu_timeout(self) -> int:
+        try:
+            return max(30, int(float(self._cfg("menu_timeout", 300))))
+        except (TypeError, ValueError):
+            return 300
+
+    @property
+    def request_timeout(self) -> float:
+        try:
+            return max(3.0, float(self._cfg("request_timeout", 20)))
+        except (TypeError, ValueError):
+            return 20.0
+
+    def _client(self) -> StudyClient:
+        return StudyClient(
+            self.api_base,
+            self._cfg("study_admin_user", "admin"),
+            self._cfg("study_admin_password", ""),
+            timeout=self.request_timeout,
+        )
+
+    def _is_admin(self, uid: str) -> bool:
+        return str(uid) in self.admin_qq
+
+    # -------------------------------------------------------------- 数据（KV）
+    def _default_user(self) -> dict:
+        return {
+            "credits": _to_float(self._cfg("default_credits", 0)),
+            "authorized": bool(self._cfg("default_authorized", False)),
+            "created_at": int(time.time()),
+            "submitted": 0,
+            "spent": 0.0,
+        }
+
+    async def _load_all(self) -> dict:
+        if self._cache is None:
+            try:
+                data = await self.get_kv_data(KV_KEY, {})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[study_helper] 读取插件数据失败: {exc}")
+                data = {}
+            if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
+                data = {"users": {}}
+            self._cache = data
+        return self._cache
+
+    async def _save_all(self):
+        try:
+            await self.put_kv_data(KV_KEY, self._cache or {"users": {}})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[study_helper] 保存插件数据失败: {exc}")
+
+    async def _user(self, uid: str) -> dict:
+        data = await self._load_all()
+        uid = str(uid)
+        user = data["users"].get(uid)
+        if not isinstance(user, dict):
+            user = self._default_user()
+            data["users"][uid] = user
+            await self._save_all()
+        else:
+            user.setdefault("credits", 0.0)
+            user.setdefault("authorized", False)
+            user.setdefault("submitted", 0)
+            user.setdefault("spent", 0.0)
+        return user
+
+    # ---------------------------------------------------------------- 积分
+    @staticmethod
+    def _credits(user: dict) -> float:
+        return _to_float(user.get("credits"), 0.0)
+
+    @staticmethod
+    def _fmt(value) -> str:
+        v = _to_float(value)
+        return "无限" if v == -1 else f"{v:.2f}"
+
+    @classmethod
+    def _amount_text(cls, value) -> str:
+        v = _to_float(value)
+        return "无限" if v == -1 else f"{v:.2f} 分"
+
+    def _enough(self, user: dict, cost: float) -> bool:
+        balance = self._credits(user)
+        return balance == -1 or balance + 1e-9 >= cost
+
+    def _charge(self, user: dict, cost: float) -> float:
+        balance = self._credits(user)
+        if balance == -1 or cost <= 0:
+            return balance
+        balance = round(max(0.0, balance - cost), 2)
+        user["credits"] = balance
+        user["spent"] = round(_to_float(user.get("spent")) + cost, 2)
+        return balance
+
+    def _allowed(self, uid: str, user: dict) -> bool:
+        return self._is_admin(uid) or bool(user.get("authorized"))
+
+    @staticmethod
+    def _deny_msg(uid: str) -> str:
+        return (f"⛔ 你还没有使用授权。\n"
+                f"请联系管理员发送：学习授权 {uid} [初始积分] 后再使用。")
+
+    # ---------------------------------------------------------------- 状态
+    def _get_state(self, uid: str) -> dict | None:
+        st = self.states.get(uid)
+        if not st:
+            return None
+        if time.time() - st.get("ts", 0) > self.menu_timeout:
+            self.states.pop(uid, None)
+            return None
+        return st
+
+    def _set_state(self, uid: str, menu: str | None = None, step: str | None = None,
+                   data: dict | None = None):
+        self.states[uid] = {"menu": menu, "step": step, "ts": time.time(),
+                             "data": data or {}}
+
+    # ---------------------------------------------------------------- 文案
+    def _menu_text(self, user: dict) -> str:
+        return "\n".join([
+            "📚 学习助手 · 主菜单",
+            f"💰 积分余额：{self._fmt(self._credits(user))} 分"
+            f"（每提交 1 个账号扣 {self.cost_per_account:.2f} 分）",
+            "",
+            "1. 提交账号（单个：账号 密码）",
+            "2. 批量提交（每行一个：账号 密码）",
+            "3. 修改指定账号密码",
+            "4. 查询学习情况",
+            "5. 查询积分余额",
+            "0. 退出菜单",
+            "",
+            f"回复数字选择（{self.menu_timeout} 秒内有效）",
+        ])
+
+    def _credits_text(self, user: dict) -> str:
+        balance = self._credits(user)
+        return "\n".join([
+            "💰 积分余额：" + ("无限" if balance == -1 else f"{balance:.2f} 分"),
+            "授权状态：" + ("已授权 ✅" if user.get("authorized") else "未授权 ⛔"),
+            f"计费标准：每提交 1 个账号扣 {self.cost_per_account:.2f} 分（重复跳过不扣）",
+            f"累计提交：{int(user.get('submitted') or 0)} 个，"
+            f"累计消耗 {_to_float(user.get('spent')):.2f} 分",
+        ])
+
+    # ------------------------------------------------------------ 业务操作
+    async def _format_status(self, account: str | None) -> str:
+        try:
+            data = await asyncio.to_thread(self._client().state)
+        except StudyError as exc:
+            return f"❌ {exc}"
+        accounts = data.get("accounts") or []
+        if account:
+            acc = next((a for a in accounts if str(a.get("username")) == str(account)), None)
+            if not acc:
+                return f"❌ 学习助手里没有账号 {account}（可能还没提交成功）"
+            lines = [
+                f"📖 学习情况 · {acc.get('username')}",
+                f"状态：{STATUS_TEXT.get(acc.get('status'), acc.get('status'))}",
+            ]
+            if acc.get("verdict"):
+                lines.append(f"结论：{acc.get('verdict')}")
+            if acc.get("progress"):
+                lines.append(f"进度：{acc.get('progress')}")
+            if acc.get("detail"):
+                lines.append(f"说明：{acc.get('detail')}")
+            if acc.get("projectId"):
+                lines.append(f"培训项目：{acc.get('projectId')}")
+            if acc.get("updated_at"):
+                lines.append(f"更新时间：{acc.get('updated_at')}")
+            return "\n".join(lines)
+
+        st = data.get("stats") or {}
+        lines = [
+            "📊 学习情况总览",
+            f"共 {st.get('total', 0)} 个账号：已完成 {st.get('done', 0)} · 进行中 {st.get('running', 0)}"
+            f" · 待开始 {st.get('pending', 0)} · 休眠 {st.get('sleeping', 0)}"
+            f" · 已停止 {st.get('stopped', 0)} · 失败 {st.get('failed', 0)}",
+        ]
+        if not accounts:
+            lines.append("（还没有账号）")
+            return "\n".join(lines)
+        lines.append("")
+        lines.append("查看单个账号详情：学习查询 账号")
+        for i, acc in enumerate(accounts[:40], 1):
+            stat = STATUS_TEXT.get(acc.get("status"), acc.get("status"))
+            prog = str(acc.get("progress") or "")
+            if len(prog) > 26:
+                prog = prog[:26] + "…"
+            lines.append(f"{i}. {acc.get('username')} · {stat}" + (f" · {prog}" if prog else ""))
+        if len(accounts) > 40:
+            lines.append(f"… 还有 {len(accounts) - 40} 个账号未显示")
+        return "\n".join(lines)
+
+    async def _do_submit(self, user: dict, pairs: list[tuple[str, str]]) -> str:
+        """提交账号并扣积分（调用方需持有 self._lock）。"""
+        rate = self.cost_per_account
+        count = len(pairs)
+        estimate = round(rate * count, 2)
+        if not self._enough(user, estimate):
+            return (f"❌ 积分不足：提交 {count} 个账号需要 {estimate:.2f} 分，"
+                    f"当前余额 {self._fmt(self._credits(user))} 分。")
+        text = "\n".join(f"{u} {p}" for u, p in pairs)
+        try:
+            res = await asyncio.to_thread(self._client().add_accounts, text)
+        except StudyError as exc:
+            return f"❌ {exc}"
+        added = int(res.get("added") or 0)
+        requeued = int(res.get("requeued") or 0)
+        skipped = int(res.get("skipped") or 0)
+        billable = added + requeued
+        cost = round(rate * billable, 2)
+        balance = self._charge(user, cost)
+        user["submitted"] = int(user.get("submitted") or 0) + billable
+        await self._save_all()
+
+        lines = []
+        if billable > 0:
+            lines.append(f"✅ 已提交 {billable} 个账号到学习助手（新增 {added} 个，重新排队 {requeued} 个）")
+            lines.append(f"💰 扣除 {cost:.2f} 积分，余额 {self._fmt(balance)} 分")
+            lines.append("学习会自动开始。发送「学习查询」查看进度。")
+        else:
+            lines.append("ℹ️ 这些账号已在学习列表中（待开始 / 进行中 / 休眠中），本次没有新提交，不扣积分。")
+        if skipped:
+            lines.append(f"（跳过 {skipped} 个已在排队 / 运行 / 休眠中的账号）")
+        return "\n".join(lines)
+
+    async def _do_change_password(self, account: str, new_password: str) -> str:
+        try:
+            res = await asyncio.to_thread(self._client().change_password, account, new_password)
+        except StudyError as exc:
+            return f"❌ {exc}"
+        msg = f"✅ 已修改账号 {account} 的登录密码。"
+        if res.get("requeued"):
+            msg += "\n该账号之前未完成，已重新排队开始学习。"
+        return msg
+
+    # ------------------------------------------------------------- 菜单入口
+    @filter.command("学习")
+    async def cmd_menu(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        async with self._lock:
+            user = await self._user(uid)
+            if not self._allowed(uid, user):
+                yield event.plain_result(self._deny_msg(uid))
+                return
+            self._set_state(uid, menu="main")
+            yield event.plain_result(self._menu_text(user))
+
+    @filter.regex(r"^\d+$")
+    async def on_menu_number(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        st = self._get_state(uid)
+        if not st or st.get("menu") != "main" or st.get("step"):
+            return
+        text = (event.message_str or "").strip()
+        async with self._lock:
+            user = await self._user(uid)
+            if not self._allowed(uid, user):
+                self.states.pop(uid, None)
+                yield event.plain_result(self._deny_msg(uid))
+                return
+            if text == "0":
+                self.states.pop(uid, None)
+                yield event.plain_result("👋 已退出学习助手菜单")
+            elif text == "1":
+                self._set_state(uid, menu="main", step="submit_one")
+                yield event.plain_result("📝 请输入：账号 密码（例如 13800001111 密码123）\n发送 0 取消")
+            elif text == "2":
+                self._set_state(uid, menu="main", step="batch_input")
+                yield event.plain_result("📋 请发送账号列表：每行一个「账号 密码」，可一次发多行。\n发送 0 取消")
+            elif text == "3":
+                self._set_state(uid, menu="main", step="change_pwd")
+                yield event.plain_result("🔑 请输入：账号 新密码（例如 13800001111 新密码456）\n发送 0 取消")
+            elif text == "4":
+                result = await self._format_status(None)
+                st["step"] = None
+                st["ts"] = time.time()
+                yield event.plain_result(result)
+            elif text == "5":
+                st["step"] = None
+                st["ts"] = time.time()
+                yield event.plain_result(self._credits_text(user))
+            else:
+                yield event.plain_result("❌ 没有这个选项，请回复 0-5")
+
+    # ------------------------------------------------------------ 交互输入
+    @filter.regex(r"(?s)^.+$")
+    async def on_step_input(self, event: AstrMessageEvent):
+        text = (event.message_str or "").strip()
+        if not text:
+            return
+        if text.startswith("学习"):
+            return  # 以「学习」开头的交给命令处理器
+        uid = str(event.get_sender_id())
+        st = self._get_state(uid)
+        if not st or not st.get("step"):
+            return
+        step = st.get("step")
+        if text in ("0", "取消", "q", "Q"):
+            self.states.pop(uid, None)
+            yield event.plain_result("👋 已取消")
+            return
+
+        async with self._lock:
+            user = await self._user(uid)
+            if not self._allowed(uid, user):
+                self.states.pop(uid, None)
+                yield event.plain_result(self._deny_msg(uid))
+                return
+
+            if step == "submit_one":
+                pairs, _invalid = parse_account_lines(text)
+                if not pairs:
+                    yield event.plain_result("❌ 格式不对，请发送：账号 密码（例如 13800001111 密码123）")
+                    return
+                result = await self._do_submit(user, pairs)
+                st["step"] = None
+                st["ts"] = time.time()
+                yield event.plain_result(result)
+
+            elif step == "batch_input":
+                pairs, invalid = parse_account_lines(text)
+                if not pairs:
+                    yield event.plain_result("❌ 没有识别到有效账号。每行一个「账号 密码」，请重新发送，或发送 0 取消")
+                    return
+                rate = self.cost_per_account
+                estimate = round(rate * len(pairs), 2)
+                if not self._enough(user, estimate):
+                    balance = self._credits(user)
+                    can = 0 if balance <= 0 or rate <= 0 else int((balance + 1e-9) // rate)
+                    yield event.plain_result(
+                        f"❌ 积分不足：{len(pairs)} 个账号需要 {estimate:.2f} 分，当前余额 "
+                        f"{self._fmt(balance)} 分，最多还能提交 {can} 个。")
+                    return
+                st["data"] = {"pairs": pairs, "invalid": invalid}
+                st["step"] = "batch_confirm"
+                st["ts"] = time.time()
+                extra = f"（{len(invalid)} 行格式不对将忽略）" if invalid else ""
+                yield event.plain_result(
+                    f"📋 共识别 {len(pairs)} 个有效账号{extra}\n"
+                    f"预计扣除 {estimate:.2f} 分，当前余额 {self._fmt(self._credits(user))} 分。\n"
+                    f"回复「确认」提交，回复「取消」退出。")
+
+            elif step == "batch_confirm":
+                if text.lower() not in ("确认", "确定", "y", "yes", "是"):
+                    yield event.plain_result("未提交。回复「确认」提交，或回复「取消」退出。")
+                    return
+                pairs = (st.get("data") or {}).get("pairs") or []
+                st["step"] = None
+                st["data"] = {}
+                st["ts"] = time.time()
+                if not pairs:
+                    yield event.plain_result("❌ 没有待提交的账号，请重新选择菜单。")
+                    return
+                result = await self._do_submit(user, pairs)
+                yield event.plain_result(result)
+
+            elif step == "change_pwd":
+                parts = text.split(None, 1)
+                if len(parts) < 2 or not parts[0].strip() or not parts[1].strip():
+                    yield event.plain_result("❌ 格式不对，请发送：账号 新密码")
+                    return
+                result = await self._do_change_password(parts[0].strip(), parts[1].strip())
+                st["step"] = None
+                st["ts"] = time.time()
+                yield event.plain_result(result)
+
+    # ------------------------------------------------------------ 快捷命令
+    @filter.regex(r"^学习提交(?:\s+.*)?$")
+    async def cmd_submit(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        text = (event.message_str or "").strip()
+        arg = text[len("学习提交"):].strip()
+        async with self._lock:
+            user = await self._user(uid)
+            if not self._allowed(uid, user):
+                yield event.plain_result(self._deny_msg(uid))
+                return
+            if not arg:
+                self._set_state(uid, menu="main", step="submit_one")
+                yield event.plain_result("📝 请输入：账号 密码（例如 13800001111 密码123）\n发送 0 取消")
+                return
+            pairs, _invalid = parse_account_lines(arg)
+            if not pairs:
+                yield event.plain_result("❌ 格式不对，请发送：学习提交 账号 密码")
+                return
+            self.states.pop(uid, None)
+            yield event.plain_result(await self._do_submit(user, pairs))
+
+    @filter.regex(r"(?s)^学习批量(?:\s+.*)?$")
+    async def cmd_batch(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        text = (event.message_str or "").strip()
+        arg = text[len("学习批量"):].strip()
+        async with self._lock:
+            user = await self._user(uid)
+            if not self._allowed(uid, user):
+                yield event.plain_result(self._deny_msg(uid))
+                return
+            if not arg:
+                self._set_state(uid, menu="main", step="batch_input")
+                yield event.plain_result("📋 请发送账号列表：每行一个「账号 密码」，可一次发多行。\n发送 0 取消")
+                return
+            pairs, invalid = parse_account_lines(arg)
+            if not pairs:
+                yield event.plain_result("❌ 没有识别到有效账号，每行一个「账号 密码」。")
+                return
+            rate = self.cost_per_account
+            estimate = round(rate * len(pairs), 2)
+            if not self._enough(user, estimate):
+                yield event.plain_result(
+                    f"❌ 积分不足：{len(pairs)} 个账号需要 {estimate:.2f} 分，当前余额 "
+                    f"{self._fmt(self._credits(user))} 分。")
+                return
+            self._set_state(uid, menu="main", step="batch_confirm",
+                            data={"pairs": pairs, "invalid": invalid})
+            extra = f"（{len(invalid)} 行格式不对将忽略）" if invalid else ""
+            yield event.plain_result(
+                f"📋 共识别 {len(pairs)} 个有效账号{extra}\n"
+                f"预计扣除 {estimate:.2f} 分，当前余额 {self._fmt(self._credits(user))} 分。\n"
+                f"回复「确认」提交，回复「取消」退出。")
+
+    @filter.regex(r"^学习改密(?:\s+.*)?$")
+    async def cmd_change_pwd(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        text = (event.message_str or "").strip()
+        arg = text[len("学习改密"):].strip()
+        async with self._lock:
+            user = await self._user(uid)
+            if not self._allowed(uid, user):
+                yield event.plain_result(self._deny_msg(uid))
+                return
+            if not arg:
+                self._set_state(uid, menu="main", step="change_pwd")
+                yield event.plain_result("🔑 请输入：账号 新密码（例如 13800001111 新密码456）\n发送 0 取消")
+                return
+            parts = arg.split(None, 1)
+            if len(parts) < 2 or not parts[1].strip():
+                yield event.plain_result("❌ 格式：学习改密 账号 新密码")
+                return
+            self.states.pop(uid, None)
+            yield event.plain_result(await self._do_change_password(parts[0].strip(), parts[1].strip()))
+
+    @filter.regex(r"^学习查询(?:\s+.*)?$")
+    async def cmd_query(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        text = (event.message_str or "").strip()
+        arg = text[len("学习查询"):].strip()
+        async with self._lock:
+            user = await self._user(uid)
+        if not self._allowed(uid, user):
+            yield event.plain_result(self._deny_msg(uid))
+            return
+        yield event.plain_result(await self._format_status(arg or None))
+
+    @filter.regex(r"^学习积分$")
+    async def cmd_credits(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        async with self._lock:
+            user = await self._user(uid)
+        if not self._allowed(uid, user):
+            yield event.plain_result(self._deny_msg(uid))
+            return
+        yield event.plain_result(self._credits_text(user))
+
+    # ------------------------------------------------------------ 管理员命令
+    @filter.regex(r"^学习管理$")
+    async def cmd_admin_menu(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        if not self._is_admin(uid):
+            yield event.plain_result("⛔ 仅管理员可用。")
+            return
+        async with self._lock:
+            data = await self._load_all()
+            users = data.get("users") or {}
+            auth_n = sum(1 for u in users.values() if isinstance(u, dict) and u.get("authorized"))
+            total = 0.0
+            for u in users.values():
+                if isinstance(u, dict):
+                    c = _to_float(u.get("credits"))
+                    if c > 0:
+                        total += c
+            lines = [
+                "🛠 学习助手 · 管理面板",
+                f"用户数：{len(users)} ｜ 已授权：{auth_n} ｜ 积分合计：{total:.2f}",
+                f"当前计费：每提交 1 个账号扣 {self.cost_per_account:.2f} 分（在 AstrBot 插件配置项 cost_per_account 修改）",
+                f"学习助手地址：{self.api_base}",
+                "",
+                "管理员命令：",
+                "学习授权 QQ号 [初始积分]  — 授权用户（可同时加分）",
+                "学习取消授权 QQ号  — 取消授权",
+                "学习加分 QQ号 数量  — 增加积分",
+                "学习扣分 QQ号 数量  — 扣减积分",
+                "学习设分 QQ号 数量  — 设为指定积分（-1 为无限）",
+                "学习用户  — 查看所有用户",
+            ]
+            yield event.plain_result("\n".join(lines))
+
+    @filter.regex(r"^学习用户$")
+    async def cmd_admin_users(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        if not self._is_admin(uid):
+            yield event.plain_result("⛔ 仅管理员可用。")
+            return
+        async with self._lock:
+            data = await self._load_all()
+            users = data.get("users") or {}
+            if not users:
+                yield event.plain_result("📭 还没有用户记录。")
+                return
+            lines = [f"👥 用户列表（共 {len(users)} 个）"]
+            for qq, u in users.items():
+                if not isinstance(u, dict):
+                    continue
+                lines.append(
+                    f"{qq} · {'已授权' if u.get('authorized') else '未授权'} · "
+                    f"积分 {self._fmt(u.get('credits'))} · 累计提交 {int(u.get('submitted') or 0)} 个")
+            yield event.plain_result("\n".join(lines))
+
+    @staticmethod
+    def _parse_qq_amount(arg: str):
+        parts = arg.split()
+        if not parts:
+            return None, None
+        return parts[0].strip(), (parts[1].strip() if len(parts) >= 2 else None)
+
+    @filter.regex(r"^学习授权(?:\s+.*)?$")
+    async def cmd_admin_authorize(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        if not self._is_admin(uid):
+            yield event.plain_result("⛔ 仅管理员可用。")
+            return
+        text = (event.message_str or "").strip()
+        arg = text[len("学习授权"):].strip()
+        target, amount_raw = self._parse_qq_amount(arg)
+        if not target or not self._qq_re.fullmatch(target):
+            yield event.plain_result("❌ 格式：学习授权 QQ号 [初始积分]，例如：学习授权 123456789 10")
+            return
+        add = 0.0
+        if amount_raw is not None:
+            try:
+                add = float(amount_raw)
+            except ValueError:
+                yield event.plain_result("❌ 初始积分必须是数字")
+                return
+        async with self._lock:
+            data = await self._load_all()
+            user = data["users"].get(target)
+            if not isinstance(user, dict):
+                user = self._default_user()
+                user["authorized"] = False
+                user["credits"] = 0.0
+                data["users"][target] = user
+            user["authorized"] = True
+            if add:
+                cur = self._credits(user)
+                if cur != -1:
+                    user["credits"] = round(max(0.0, cur + add), 2)
+            await self._save_all()
+            yield event.plain_result(
+                f"✅ 已授权 {target}，当前积分 {self._amount_text(user.get('credits'))}。")
+
+    @filter.regex(r"^学习取消授权(?:\s+.*)?$")
+    async def cmd_admin_revoke(self, event: AstrMessageEvent):
+        uid = str(event.get_sender_id())
+        if not self._is_admin(uid):
+            yield event.plain_result("⛔ 仅管理员可用。")
+            return
+        text = (event.message_str or "").strip()
+        target = text[len("学习取消授权"):].strip().split()[0] if text[len("学习取消授权"):].strip() else ""
+        if not target or not self._qq_re.fullmatch(target):
+            yield event.plain_result("❌ 格式：学习取消授权 QQ号")
+            return
+        async with self._lock:
+            data = await self._load_all()
+            user = data["users"].get(target)
+            if not isinstance(user, dict):
+                yield event.plain_result(f"❌ 没有找到用户 {target}")
+                return
+            user["authorized"] = False
+            await self._save_all()
+            yield event.plain_result(f"✅ 已取消 {target} 的使用授权。")
+
+    async def _admin_credit_op(self, event: AstrMessageEvent, op: str):
+        uid = str(event.get_sender_id())
+        if not self._is_admin(uid):
+            yield event.plain_result("⛔ 仅管理员可用。")
+            return
+        text = (event.message_str or "").strip()
+        cmd = {"add": "学习加分", "sub": "学习扣分", "set": "学习设分"}[op]
+        arg = text[len(cmd):].strip()
+        target, amount_raw = self._parse_qq_amount(arg)
+        if not target or not self._qq_re.fullmatch(target) or amount_raw is None:
+            yield event.plain_result(f"❌ 格式：{cmd} QQ号 数量")
+            return
+        try:
+            amount = float(amount_raw)
+        except ValueError:
+            yield event.plain_result("❌ 数量必须是数字")
+            return
+        if op in ("add", "sub") and amount <= 0:
+            yield event.plain_result("❌ 数量必须大于 0")
+            return
+        if op == "set" and amount != -1 and amount < 0:
+            yield event.plain_result("❌ 设置积分只能填 0 或正数，-1 表示无限")
+            return
+        async with self._lock:
+            data = await self._load_all()
+            user = data["users"].get(target)
+            if not isinstance(user, dict):
+                if op == "set":
+                    user = self._default_user()
+                    user["authorized"] = False
+                    user["credits"] = 0.0
+                    data["users"][target] = user
+                else:
+                    yield event.plain_result(f"❌ 没有找到用户 {target}，请先用「学习授权 {target}」授权")
+                    return
+            cur = self._credits(user)
+            if op == "set":
+                new = round(amount, 2)
+            elif op == "add":
+                new = -1 if cur == -1 else round(max(0.0, cur + amount), 2)
+            else:  # sub
+                new = -1 if cur == -1 else round(max(0.0, cur - amount), 2)
+            user["credits"] = new
+            await self._save_all()
+            yield event.plain_result(f"✅ 用户 {target} 当前积分：{self._amount_text(new)}")
+
+    @filter.regex(r"^学习加分(?:\s+.*)?$")
+    async def cmd_admin_add(self, event: AstrMessageEvent):
+        async for result in self._admin_credit_op(event, "add"):
+            yield result
+
+    @filter.regex(r"^学习扣分(?:\s+.*)?$")
+    async def cmd_admin_sub(self, event: AstrMessageEvent):
+        async for result in self._admin_credit_op(event, "sub"):
+            yield result
+
+    @filter.regex(r"^学习设分(?:\s+.*)?$")
+    async def cmd_admin_set(self, event: AstrMessageEvent):
+        async for result in self._admin_credit_op(event, "set"):
+            yield result
+
+    async def terminate(self):
+        self.states.clear()
