@@ -26,7 +26,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.1.1"
 KV_KEY = "study_helper_data_v1"
 
 STATUS_TEXT = {
@@ -335,17 +335,14 @@ class StudyHelperPlugin(Star):
     def _menu_text(self, user: dict) -> str:
         return "\n".join([
             "📚 学习助手 · 主菜单",
-            f"💰 积分余额：{self._fmt(self._credits(user))} 分"
-            f"（每提交 1 个账号扣 {self.cost_per_account:.2f} 分）",
+            f"💰 积分余额：{self._fmt(self._credits(user))} 分（每账号 {self.cost_per_account:.2f} 分）",
             "",
-            "1. 提交账号（单个：账号 密码，自动核对密码）",
-            "2. 批量提交（每行一个：账号 密码，自动核对密码）",
-            "3. 修改指定账号密码",
-            "4. 查询学习情况",
-            "5. 查询积分余额",
-            "0. 退出菜单",
-            "",
-            f"回复数字选择（{self.menu_timeout} 秒内有效）",
+            "1️⃣ 提交账号",
+            "2️⃣ 批量提交",
+            "3️⃣ 修改指定账号密码",
+            "4️⃣ 查询学习情况",
+            "5️⃣ 查询积分余额",
+            "0️⃣ 退出",
         ])
 
     def _credits_text(self, user: dict) -> str:
@@ -546,6 +543,8 @@ class StudyHelperPlugin(Star):
         st = self._get_state(uid)
         if not st or st.get("menu") != "main" or st.get("step"):
             return
+        # 标记本次事件已由菜单选择处理器处理，避免后面的通用输入处理器重复响应
+        setattr(event, "_study_menu_choice_processed", True)
         text = (event.message_str or "").strip()
         async with self._lock:
             user = await self._user(uid)
@@ -558,13 +557,13 @@ class StudyHelperPlugin(Star):
                 yield event.plain_result("👋 已退出学习助手菜单")
             elif text == "1":
                 self._set_state(uid, menu="main", step="submit_one")
-                yield event.plain_result("📝 请输入：账号 密码（例如 13800001111 密码123）\n发送 0 取消")
+                yield event.plain_result("📝 请输入「账号 密码」（例如 13800001111 密码123），输入 0 取消")
             elif text == "2":
                 self._set_state(uid, menu="main", step="batch_input")
-                yield event.plain_result("📋 请发送账号列表：每行一个「账号 密码」，可一次发多行。\n发送 0 取消")
+                yield event.plain_result("📋 请发送账号列表，每行一个「账号 密码」，可一次发多行，输入 0 取消")
             elif text == "3":
                 self._set_state(uid, menu="main", step="change_pwd")
-                yield event.plain_result("🔑 请输入：账号 新密码（例如 13800001111 新密码456）\n发送 0 取消")
+                yield event.plain_result("🔑 请输入「账号 新密码」（例如 13800001111 新密码456），输入 0 取消")
             elif text == "4":
                 result = await self._format_status(None)
                 st["step"] = None
@@ -580,6 +579,8 @@ class StudyHelperPlugin(Star):
     # ------------------------------------------------------------ 交互输入
     @filter.regex(r"(?s)^.+$")
     async def on_step_input(self, event: AstrMessageEvent):
+        if getattr(event, "_study_menu_choice_processed", False):
+            return  # 已经由菜单数字选择处理器处理
         text = (event.message_str or "").strip()
         if not text:
             return
@@ -686,7 +687,7 @@ class StudyHelperPlugin(Star):
                 return
             if not arg:
                 self._set_state(uid, menu="main", step="submit_one")
-                yield event.plain_result("📝 请输入：账号 密码（例如 13800001111 密码123）\n发送 0 取消")
+                yield event.plain_result("📝 请输入「账号 密码」（例如 13800001111 密码123），输入 0 取消")
                 return
             parsed, _invalid = parse_account_lines(arg)
             if not parsed:
@@ -713,7 +714,7 @@ class StudyHelperPlugin(Star):
                 return
             if not arg:
                 self._set_state(uid, menu="main", step="batch_input")
-                yield event.plain_result("📋 请发送账号列表：每行一个「账号 密码」，可一次发多行。\n发送 0 取消")
+                yield event.plain_result("📋 请发送账号列表，每行一个「账号 密码」，可一次发多行，输入 0 取消")
                 return
             pairs, invalid = parse_account_lines(arg)
             if not pairs:
@@ -746,7 +747,7 @@ class StudyHelperPlugin(Star):
                 return
             if not arg:
                 self._set_state(uid, menu="main", step="change_pwd")
-                yield event.plain_result("🔑 请输入：账号 新密码（例如 13800001111 新密码456）\n发送 0 取消")
+                yield event.plain_result("🔑 请输入「账号 新密码」（例如 13800001111 新密码456），输入 0 取消")
                 return
             parts = arg.split(None, 1)
             if len(parts) < 2 or not parts[1].strip():
