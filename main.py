@@ -26,7 +26,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.3.0"
 KV_KEY = "study_helper_data_v1"
 
 STATUS_TEXT = {
@@ -290,6 +290,11 @@ class StudyHelperPlugin(Star):
         v = _to_float(value)
         return "无限" if v == -1 else f"{v:.2f}"
 
+    @staticmethod
+    def _num_emoji(index: int) -> str:
+        emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣"]
+        return emojis[index - 1] if 1 <= index <= len(emojis) else f"{index}."
+
     @classmethod
     def _amount_text(cls, value) -> str:
         v = _to_float(value)
@@ -314,7 +319,7 @@ class StudyHelperPlugin(Star):
     @staticmethod
     def _deny_msg(uid: str) -> str:
         return (f"⛔ 你还没有使用授权。\n"
-                f"请联系管理员发送：学习授权 {uid} [初始积分] 后再使用。")
+                f"请联系管理员发送「学习管理」打开管理面板，选择 2️⃣ 授权用户。")
 
     # ---------------------------------------------------------------- 状态
     def _get_state(self, uid: str) -> dict | None:
@@ -591,28 +596,56 @@ class StudyHelperPlugin(Star):
         if text == "0":
             self.states.pop(uid, None)
             yield event.plain_result("👋 已退出管理面板")
-        elif text == "1":
-            self._set_state(uid, menu="admin", step="admin_auth")
-            yield event.plain_result("👤 请输入要授权的「QQ号 初始积分」（例如 123456789 10），初始积分可不填，输入 0 取消")
-        elif text == "2":
-            self._set_state(uid, menu="admin", step="admin_revoke")
-            yield event.plain_result("👤 请输入要取消授权的 QQ 号（例如 123456789），输入 0 取消")
-        elif text == "3":
-            self._set_state(uid, menu="admin", step="admin_add")
-            yield event.plain_result("➕ 请输入「QQ号 数量」（例如 123456789 5），输入 0 取消")
-        elif text == "4":
-            self._set_state(uid, menu="admin", step="admin_sub")
-            yield event.plain_result("➖ 请输入「QQ号 数量」（例如 123456789 5），输入 0 取消")
-        elif text == "5":
-            self._set_state(uid, menu="admin", step="admin_set")
-            yield event.plain_result("💰 请输入「QQ号 数量」（例如 123456789 10，-1 表示无限），输入 0 取消")
-        elif text == "6":
+            return
+        if text == "1":
             st["step"] = None
             st["ts"] = time.time()
             yield event.plain_result(await self._admin_users_text())
             yield event.plain_result(await self._admin_menu_text())
-        else:
-            yield event.plain_result("❌ 没有这个选项，请回复 0-6")
+            return
+
+        users = await self._admin_users()
+        if text == "2":
+            picker, uids = self._admin_users_picker(users)
+            if not uids:
+                self._set_state(uid, menu="admin", step="admin_auth_qq")
+                yield event.plain_result("👤 请输入要授权的 QQ 号，输入 0 取消")
+            else:
+                self._set_state(uid, menu="admin", step="admin_auth_select", data={"uids": uids})
+                yield event.plain_result(
+                    "请选择要授权的用户序号（新用户直接输入 QQ 号）：\n" + picker +
+                    "\n请输入序号或 QQ 号，输入 0 取消：")
+            return
+
+        if text == "3":
+            picker, uids = self._admin_users_picker(users, only_authorized=True)
+            if not uids:
+                yield event.plain_result("📭 暂无已授权用户")
+                yield event.plain_result(await self._admin_menu_text())
+            else:
+                self._set_state(uid, menu="admin", step="admin_revoke_select", data={"uids": uids})
+                yield event.plain_result(
+                    "请选择要取消授权的用户序号：\n" + picker + "\n请输入序号，输入 0 取消：")
+            return
+
+        action_map = {
+            "4": ("admin_set_select", "修改积分"),
+            "5": ("admin_add_select", "增加积分"),
+            "6": ("admin_sub_select", "扣除积分"),
+        }
+        if text in action_map:
+            step_name, label = action_map[text]
+            picker, uids = self._admin_users_picker(users)
+            if not uids:
+                yield event.plain_result("📭 暂无用户记录，请先选择 2️⃣ 授权用户")
+                yield event.plain_result(await self._admin_menu_text())
+                return
+            self._set_state(uid, menu="admin", step=step_name, data={"uids": uids})
+            yield event.plain_result(
+                f"请选择要{label}的用户序号：\n" + picker + "\n请输入序号，输入 0 取消：")
+            return
+
+        yield event.plain_result("❌ 没有这个选项，请回复 0-6")
 
     # ------------------------------------------------------------ 交互输入
     @filter.regex(r"(?s)^.+$")
@@ -629,7 +662,8 @@ class StudyHelperPlugin(Star):
         if not st or not st.get("step"):
             return
         step = st.get("step")
-        if text in ("0", "取消", "q", "Q"):
+        # 修改积分步骤里 0 是有效积分（清零），不能当成取消
+        if text in ("0", "取消", "q", "Q") and not (str(step) == "admin_set_value" and text == "0"):
             if str(step).startswith("admin_") and self._is_admin(uid):
                 self._set_state(uid, menu="admin", step=None)
                 yield event.plain_result("👋 已取消")
@@ -711,52 +745,102 @@ class StudyHelperPlugin(Star):
                 st["ts"] = time.time()
                 change_pwd = (parts[0].strip(), parts[1].strip())
 
-            elif step in ("admin_auth", "admin_revoke", "admin_add", "admin_sub", "admin_set"):
+            elif str(step).startswith("admin_"):
                 if not self._is_admin(uid):
                     self.states.pop(uid, None)
                     yield event.plain_result("⛔ 仅管理员可用。")
                     return
-                parts = text.split()
-                if step == "admin_auth":
-                    if not parts or len(parts) > 2 or not self._qq_re.fullmatch(parts[0]):
-                        yield event.plain_result("❌ 格式不对，请输入「QQ号 初始积分」，例如 123456789 10（初始积分可不填）")
+                data_state = st.get("data") or {}
+                uids = data_state.get("uids") or []
+
+                if step == "admin_auth_qq":
+                    target = text.strip()
+                    if not self._qq_re.fullmatch(target):
+                        yield event.plain_result("❌ QQ 号格式不对，请重新输入，或输入 0 取消")
                         return
-                    add = 0.0
-                    if len(parts) == 2:
-                        try:
-                            add = float(parts[1])
-                        except ValueError:
-                            yield event.plain_result("❌ 初始积分必须是数字")
+                    st["step"] = None
+                    st["ts"] = time.time()
+                    admin_action = ("auth", target)
+
+                elif step == "admin_auth_select":
+                    target = None
+                    if text.isdigit():
+                        idx = int(text)
+                        if 1 <= idx <= len(uids):
+                            target = uids[idx - 1]
+                    if target is not None:
+                        st["step"] = None
+                        st["ts"] = time.time()
+                        admin_action = ("auth", target)
+                    elif self._qq_re.fullmatch(text):
+                        st["step"] = None
+                        st["ts"] = time.time()
+                        admin_action = ("auth", text)
+                    else:
+                        yield event.plain_result(
+                            f"❌ 序号无效，请输入 1 到 {len(uids)} 之间的数字，或直接输入新 QQ 号")
+                        return
+
+                elif step in ("admin_revoke_select", "admin_set_select", "admin_add_select", "admin_sub_select"):
+                    if not text.isdigit() or not (1 <= int(text) <= len(uids)):
+                        yield event.plain_result(
+                            f"❌ 序号无效，请输入 1 到 {len(uids)} 之间的数字，输入 0 取消")
+                        return
+                    target = uids[int(text) - 1]
+                    if step == "admin_revoke_select":
+                        st["step"] = None
+                        st["ts"] = time.time()
+                        admin_action = ("revoke", target)
+                    else:
+                        all_data = await self._load_all()
+                        target_user = (all_data.get("users") or {}).get(target)
+                        if not isinstance(target_user, dict):
+                            yield event.plain_result("❌ 该用户已不存在，请重新操作")
                             return
-                    st["step"] = None
-                    st["ts"] = time.time()
-                    admin_action = ("auth", parts[0], add)
-                elif step == "admin_revoke":
-                    if len(parts) != 1 or not self._qq_re.fullmatch(parts[0]):
-                        yield event.plain_result("❌ 格式不对，请输入要取消授权的 QQ 号")
+                        data_state["uid"] = target
+                        st["data"] = data_state
+                        st["ts"] = time.time()
+                        cur_text = self._fmt(target_user.get("credits"))
+                        if step == "admin_set_select":
+                            st["step"] = "admin_set_value"
+                            yield event.plain_result(
+                                f"已选择用户 {target}（当前积分 {cur_text}）\n"
+                                "请输入新的积分（输入 -1 表示不限，发送「取消」退出）：")
+                        elif step == "admin_add_select":
+                            st["step"] = "admin_add_value"
+                            yield event.plain_result(
+                                f"已选择用户 {target}（当前积分 {cur_text}）\n请输入要增加的积分，输入 0 取消：")
+                        else:
+                            st["step"] = "admin_sub_value"
+                            yield event.plain_result(
+                                f"已选择用户 {target}（当前积分 {cur_text}）\n请输入要扣除的积分，输入 0 取消：")
                         return
-                    st["step"] = None
-                    st["ts"] = time.time()
-                    admin_action = ("revoke", parts[0])
-                else:
-                    if len(parts) != 2 or not self._qq_re.fullmatch(parts[0]):
-                        yield event.plain_result("❌ 格式不对，请输入「QQ号 数量」，例如 123456789 5")
+
+                elif step in ("admin_set_value", "admin_add_value", "admin_sub_value"):
+                    target = data_state.get("uid")
+                    if not target:
+                        st["step"] = None
+                        st["ts"] = time.time()
+                        yield event.plain_result("❌ 未选择用户，请重新操作")
                         return
                     try:
-                        amount = float(parts[1])
+                        amount = float(text)
                     except ValueError:
-                        yield event.plain_result("❌ 数量必须是数字")
+                        yield event.plain_result("❌ 积分必须是数字")
                         return
-                    if step in ("admin_add", "admin_sub") and amount <= 0:
-                        yield event.plain_result("❌ 数量必须大于 0")
-                        return
-                    if step == "admin_set" and amount != -1 and amount < 0:
-                        yield event.plain_result("❌ 设置积分只能填 0 或正数，-1 表示无限")
-                        return
+                    if step == "admin_set_value":
+                        if amount != -1 and amount < 0:
+                            yield event.plain_result("❌ 积分只能填 -1（不限）或 0 以上的数字")
+                            return
+                        op = "set"
+                    else:
+                        if amount <= 0:
+                            yield event.plain_result("❌ 数量必须大于 0")
+                            return
+                        op = "add" if step == "admin_add_value" else "sub"
                     st["step"] = None
                     st["ts"] = time.time()
-                    op = {"admin_add": "add", "admin_sub": "sub", "admin_set": "set"}[step]
-                    admin_action = ("credit", op, parts[0], amount)
+                    admin_action = ("credit", op, target, amount)
 
         if submit_pairs:
             yield event.plain_result("⏳ 正在提交并核对账号密码，请稍候…")
@@ -766,7 +850,7 @@ class StudyHelperPlugin(Star):
         elif admin_action:
             kind = admin_action[0]
             if kind == "auth":
-                result = await self._admin_do_authorize(admin_action[1], admin_action[2])
+                result = await self._admin_do_authorize(admin_action[1], 0.0)
             elif kind == "revoke":
                 result = await self._admin_do_revoke(admin_action[1])
             else:
@@ -880,6 +964,22 @@ class StudyHelperPlugin(Star):
         yield event.plain_result(self._credits_text(user))
 
     # ------------------------------------------------------------ 管理员命令
+    async def _admin_users(self) -> dict:
+        async with self._lock:
+            data = await self._load_all()
+            return data.get("users") or {}
+
+    def _admin_users_picker(self, users: dict, only_authorized: bool = False) -> tuple[str, list[str]]:
+        uids = [qq for qq, u in users.items()
+                if isinstance(u, dict) and (not only_authorized or u.get("authorized"))]
+        lines = []
+        for i, qq in enumerate(uids, 1):
+            u = users[qq]
+            lines.append(
+                f"{self._num_emoji(i)} QQ {qq} · {'已授权' if u.get('authorized') else '未授权'}"
+                f" · 积分 {self._fmt(u.get('credits'))}")
+        return "\n".join(lines), uids
+
     async def _admin_menu_text(self) -> str:
         async with self._lock:
             data = await self._load_all()
@@ -896,29 +996,27 @@ class StudyHelperPlugin(Star):
             f"👥 用户：{len(users)} ｜ 已授权：{auth_n} ｜ 积分合计：{total:.2f}",
             f"💰 当前计费：每账号 {self.cost_per_account:.2f} 分",
             "",
-            "1️⃣ 授权用户",
-            "2️⃣ 取消授权",
-            "3️⃣ 增加积分",
-            "4️⃣ 扣除积分",
-            "5️⃣ 设置积分",
-            "6️⃣ 查看所有用户",
+            "1️⃣ 查看所有用户",
+            "2️⃣ 授权用户",
+            "3️⃣ 取消授权",
+            "4️⃣ 修改积分（-1 为不限）",
+            "5️⃣ 增加积分",
+            "6️⃣ 扣除积分",
             "0️⃣ 退出",
         ])
 
     async def _admin_users_text(self) -> str:
-        async with self._lock:
-            data = await self._load_all()
-            users = data.get("users") or {}
-            if not users:
-                return "📭 还没有用户记录。"
-            lines = [f"👥 用户列表（共 {len(users)} 个）"]
-            for qq, u in users.items():
-                if not isinstance(u, dict):
-                    continue
-                lines.append(
-                    f"{qq} · {'已授权' if u.get('authorized') else '未授权'} · "
-                    f"积分 {self._fmt(u.get('credits'))} · 累计提交 {int(u.get('submitted') or 0)} 个")
-            return "\n".join(lines)
+        users = await self._admin_users()
+        if not users:
+            return "📭 还没有用户记录。"
+        lines = [f"👥 用户列表（共 {len(users)} 个）"]
+        for i, (qq, u) in enumerate(users.items(), 1):
+            if not isinstance(u, dict):
+                continue
+            lines.append(
+                f"{self._num_emoji(i)} QQ {qq} · {'已授权' if u.get('authorized') else '未授权'}"
+                f" · 积分 {self._fmt(u.get('credits'))} · 累计提交 {int(u.get('submitted') or 0)} 个")
+        return "\n".join(lines)
 
     async def _admin_do_authorize(self, target: str, add: float) -> str:
         async with self._lock:
