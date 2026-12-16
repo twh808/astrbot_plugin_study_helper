@@ -23,6 +23,12 @@
         "default": 1.5,
         "hint": "按服务器实际受理的账号数（新增 + 重新排队）扣费；重复提交被跳过的不扣"
     },
+    "verify_password": {
+        "description": "提交账号后自动核对账号密码并在聊天窗口提醒",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后，提交账号时会马上登录核对一次密码是否正确并返回提醒（需要学习助手镜像为最新版）；关闭则只提交不核对"
+    },
     "default_credits": {
         "description": "新用户默认积分",
         "type": "float",

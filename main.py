@@ -11,6 +11,7 @@
 
 计费：每提交成功 1 个账号扣 cost_per_account 个积分（默认 1.5，可在 AstrBot WebUI 插件配置里改）；
       重复提交被服务器跳过（已在排队 / 运行 / 休眠中）的不扣分。
+核对：提交后立即核对账号密码是否正确，并在聊天窗口提醒核对结果（由 verify_password 配置开关控制）。
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 KV_KEY = "study_helper_data_v1"
 
 STATUS_TEXT = {
@@ -79,12 +80,16 @@ class StudyClient:
                 msg = "学习助手还没设置管理员账号，请先打开网页完成首次设置"
             raise StudyError(f"登录学习助手失败：{msg}")
 
-    def _request(self, method: str, path: str, *, json_body=None, retry_login: bool = True):
+    def _request(self, method: str, path: str, *, json_body=None, retry_login: bool = True,
+                 timeout: float | None = None):
         if not self.base:
             raise StudyError("插件还没配置「学习助手服务地址」(study_api_base)")
+        tmo = timeout if timeout else self.timeout
         try:
             resp = self.session.request(method, self.base + path, json=json_body,
-                                        timeout=self.timeout)
+                                        timeout=tmo)
+        except requests.Timeout as exc:
+            raise StudyError("请求学习助手超时了，账号可能还在核对/提交，请稍后发送「学习查询」确认") from exc
         except requests.RequestException as exc:
             raise StudyError(f"连接学习助手失败：{exc}") from exc
         if resp.status_code == 401 and retry_login:
@@ -92,7 +97,8 @@ class StudyClient:
             if data.get("need_setup"):
                 raise StudyError("学习助手还没设置管理员账号，请先打开网页完成首次设置")
             self.login()
-            return self._request(method, path, json_body=json_body, retry_login=False)
+            return self._request(method, path, json_body=json_body, retry_login=False,
+                                 timeout=timeout)
         return resp
 
     def state(self) -> dict:
@@ -102,8 +108,12 @@ class StudyClient:
             raise StudyError(data.get("message") or f"查询失败（HTTP {resp.status_code}）")
         return data
 
-    def add_accounts(self, text: str) -> dict:
-        resp = self._request("POST", "/api/accounts/text", json_body={"text": text})
+    def add_accounts(self, text: str, verify: bool = False,
+                     timeout: float | None = None) -> dict:
+        body = {"text": text}
+        if verify:
+            body["verify"] = True
+        resp = self._request("POST", "/api/accounts/text", json_body=body, timeout=timeout)
         data = self._json(resp)
         if resp.status_code != 200 or not data.get("ok"):
             raise StudyError(data.get("message") or f"提交失败（HTTP {resp.status_code}）")
@@ -163,6 +173,7 @@ class StudyHelperPlugin(Star):
         self.config = config or {}
         self.states: dict[str, dict] = {}
         self._lock = asyncio.Lock()
+        self._submit_locks: dict[str, asyncio.Lock] = {}
         self._cache: dict | None = None
         self._qq_re = re.compile(r"^\d{4,20}$")
 
@@ -193,6 +204,13 @@ class StudyHelperPlugin(Star):
             return max(0.0, float(self._cfg("cost_per_account", 1.5)))
         except (TypeError, ValueError):
             return 1.5
+
+    @property
+    def verify_password(self) -> bool:
+        raw = self._cfg("verify_password", True)
+        if isinstance(raw, str):
+            return raw.strip().lower() not in ("", "0", "false", "no", "off")
+        return bool(raw)
 
     @property
     def menu_timeout(self) -> int:
@@ -320,8 +338,8 @@ class StudyHelperPlugin(Star):
             f"💰 积分余额：{self._fmt(self._credits(user))} 分"
             f"（每提交 1 个账号扣 {self.cost_per_account:.2f} 分）",
             "",
-            "1. 提交账号（单个：账号 密码）",
-            "2. 批量提交（每行一个：账号 密码）",
+            "1. 提交账号（单个：账号 密码，自动核对密码）",
+            "2. 批量提交（每行一个：账号 密码，自动核对密码）",
             "3. 修改指定账号密码",
             "4. 查询学习情况",
             "5. 查询积分余额",
@@ -389,37 +407,115 @@ class StudyHelperPlugin(Star):
             lines.append(f"… 还有 {len(accounts) - 40} 个账号未显示")
         return "\n".join(lines)
 
-    async def _do_submit(self, user: dict, pairs: list[tuple[str, str]]) -> str:
-        """提交账号并扣积分（调用方需持有 self._lock）。"""
+    def _credit_check(self, user: dict, count: int) -> str:
+        rate = self.cost_per_account
+        need = round(rate * count, 2)
+        if self._enough(user, need):
+            return ""
+        balance = self._credits(user)
+        can = 0 if balance <= 0 or rate <= 0 else int((balance + 1e-9) // rate)
+        return (f"❌ 积分不足：提交 {count} 个账号需要 {need:.2f} 分，当前余额 "
+                f"{self._fmt(balance)} 分，最多还能提交 {can} 个。")
+
+    @staticmethod
+    def _format_verifications(results: list[dict]) -> str:
+        def line_of(r: dict) -> str:
+            username = str(r.get("username") or "")
+            state = str(r.get("state") or "")
+            ok = r.get("ok")
+            msg = str(r.get("message") or "").strip()
+            if not msg:
+                msg = "密码正确" if ok is True else ("密码错误" if ok is False else "未能确认")
+            if state == "skipped":
+                return f"⏭️ {username}：{msg}"
+            if ok is True and state == "reset":
+                return f"⚠️ {username}：{msg}"
+            if ok is True:
+                return f"✅ {username}：{msg}"
+            if ok is False:
+                return f"❌ {username}：{msg}"
+            return f"⚠️ {username}：{msg}"
+
+        lines = ["🔍 账号密码核对结果："]
+        items = [r for r in (results or []) if isinstance(r, dict)]
+        skipped = [r for r in items if r.get("state") == "skipped"]
+        checked = [r for r in items if r.get("state") != "skipped"]
+        if len(checked) <= 1:
+            for r in checked:
+                lines.append(line_of(r))
+        else:
+            ok_items = [r for r in checked
+                        if r.get("ok") is True and r.get("state") != "reset"]
+            others = [r for r in checked
+                      if not (r.get("ok") is True and r.get("state") != "reset")]
+            if ok_items:
+                names = "、".join(str(r.get("username")) for r in ok_items[:10])
+                more = f" 等 {len(ok_items)} 个" if len(ok_items) > 10 else ""
+                lines.append(f"✅ 密码正确：{names}{more}")
+            for r in others:
+                lines.append(line_of(r))
+        if skipped:
+            lines.append(f"⏭️ 已在学习列表中跳过：{len(skipped)} 个（不扣积分）")
+        if any(r.get("ok") is False for r in checked):
+            lines.append("❗ 密码不正确的账号请核对后发送「学习改密 账号 新密码」修改")
+        return "\n".join(lines)
+
+    async def _do_submit(self, uid: str, pairs: list[tuple[str, str]]) -> str:
+        """提交账号、扣积分并核对账号密码（同一用户串行，不阻塞其他用户）。"""
+        uid = str(uid)
         rate = self.cost_per_account
         count = len(pairs)
         estimate = round(rate * count, 2)
-        if not self._enough(user, estimate):
-            return (f"❌ 积分不足：提交 {count} 个账号需要 {estimate:.2f} 分，"
-                    f"当前余额 {self._fmt(self._credits(user))} 分。")
-        text = "\n".join(f"{u} {p}" for u, p in pairs)
-        try:
-            res = await asyncio.to_thread(self._client().add_accounts, text)
-        except StudyError as exc:
-            return f"❌ {exc}"
-        added = int(res.get("added") or 0)
-        requeued = int(res.get("requeued") or 0)
-        skipped = int(res.get("skipped") or 0)
-        billable = added + requeued
-        cost = round(rate * billable, 2)
-        balance = self._charge(user, cost)
-        user["submitted"] = int(user.get("submitted") or 0) + billable
-        await self._save_all()
+        lock = self._submit_locks.get(uid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._submit_locks[uid] = lock
+        async with lock:
+            async with self._lock:
+                user = await self._user(uid)
+                if not self._enough(user, estimate):
+                    balance = self._credits(user)
+                    can = 0 if balance <= 0 or rate <= 0 else int((balance + 1e-9) // rate)
+                    return (f"❌ 积分不足：提交 {count} 个账号需要 {estimate:.2f} 分，"
+                            f"当前余额 {self._fmt(balance)} 分，最多还能提交 {can} 个。")
+            text = "\n".join(f"{u} {p}" for u, p in pairs)
+            verify = self.verify_password
+            wait = None
+            if verify:
+                waves = max(1, (count + 2) // 3)
+                wait = min(900.0, max(120.0, 60.0 * waves + 30.0))
+            try:
+                res = await asyncio.to_thread(self._client().add_accounts,
+                                              text, verify, wait)
+            except StudyError as exc:
+                return f"❌ {exc}"
+            added = int(res.get("added") or 0)
+            requeued = int(res.get("requeued") or 0)
+            skipped = int(res.get("skipped") or 0)
+            billable = added + requeued
+            cost = round(rate * billable, 2)
+            async with self._lock:
+                user = await self._user(uid)
+                balance = self._charge(user, cost)
+                user["submitted"] = int(user.get("submitted") or 0) + billable
+                await self._save_all()
 
         lines = []
         if billable > 0:
             lines.append(f"✅ 已提交 {billable} 个账号到学习助手（新增 {added} 个，重新排队 {requeued} 个）")
             lines.append(f"💰 扣除 {cost:.2f} 积分，余额 {self._fmt(balance)} 分")
-            lines.append("学习会自动开始。发送「学习查询」查看进度。")
         else:
             lines.append("ℹ️ 这些账号已在学习列表中（待开始 / 进行中 / 休眠中），本次没有新提交，不扣积分。")
         if skipped:
             lines.append(f"（跳过 {skipped} 个已在排队 / 运行 / 休眠中的账号）")
+        if verify:
+            verifications = res.get("verifications")
+            if isinstance(verifications, list) and verifications:
+                lines.append(self._format_verifications(verifications))
+            else:
+                lines.append("ℹ️ 当前学习助手版本不支持账号密码核对（请更新学习助手镜像到最新版）。")
+        if billable > 0:
+            lines.append("学习会自动开始。发送「学习查询」查看进度。")
         return "\n".join(lines)
 
     async def _do_change_password(self, account: str, new_password: str) -> str:
@@ -499,6 +595,8 @@ class StudyHelperPlugin(Star):
             yield event.plain_result("👋 已取消")
             return
 
+        submit_pairs = None
+        change_pwd = None
         async with self._lock:
             user = await self._user(uid)
             if not self._allowed(uid, user):
@@ -511,10 +609,13 @@ class StudyHelperPlugin(Star):
                 if not pairs:
                     yield event.plain_result("❌ 格式不对，请发送：账号 密码（例如 13800001111 密码123）")
                     return
-                result = await self._do_submit(user, pairs)
                 st["step"] = None
                 st["ts"] = time.time()
-                yield event.plain_result(result)
+                err = self._credit_check(user, len(pairs))
+                if err:
+                    yield event.plain_result(err)
+                    return
+                submit_pairs = pairs
 
             elif step == "batch_input":
                 pairs, invalid = parse_account_lines(text)
@@ -550,18 +651,26 @@ class StudyHelperPlugin(Star):
                 if not pairs:
                     yield event.plain_result("❌ 没有待提交的账号，请重新选择菜单。")
                     return
-                result = await self._do_submit(user, pairs)
-                yield event.plain_result(result)
+                err = self._credit_check(user, len(pairs))
+                if err:
+                    yield event.plain_result(err)
+                    return
+                submit_pairs = pairs
 
             elif step == "change_pwd":
                 parts = text.split(None, 1)
                 if len(parts) < 2 or not parts[0].strip() or not parts[1].strip():
                     yield event.plain_result("❌ 格式不对，请发送：账号 新密码")
                     return
-                result = await self._do_change_password(parts[0].strip(), parts[1].strip())
                 st["step"] = None
                 st["ts"] = time.time()
-                yield event.plain_result(result)
+                change_pwd = (parts[0].strip(), parts[1].strip())
+
+        if submit_pairs:
+            yield event.plain_result("⏳ 正在提交并核对账号密码，请稍候…")
+            yield event.plain_result(await self._do_submit(uid, submit_pairs))
+        elif change_pwd:
+            yield event.plain_result(await self._do_change_password(*change_pwd))
 
     # ------------------------------------------------------------ 快捷命令
     @filter.regex(r"^学习提交(?:\s+.*)?$")
@@ -569,6 +678,7 @@ class StudyHelperPlugin(Star):
         uid = str(event.get_sender_id())
         text = (event.message_str or "").strip()
         arg = text[len("学习提交"):].strip()
+        pairs = None
         async with self._lock:
             user = await self._user(uid)
             if not self._allowed(uid, user):
@@ -578,12 +688,18 @@ class StudyHelperPlugin(Star):
                 self._set_state(uid, menu="main", step="submit_one")
                 yield event.plain_result("📝 请输入：账号 密码（例如 13800001111 密码123）\n发送 0 取消")
                 return
-            pairs, _invalid = parse_account_lines(arg)
-            if not pairs:
+            parsed, _invalid = parse_account_lines(arg)
+            if not parsed:
                 yield event.plain_result("❌ 格式不对，请发送：学习提交 账号 密码")
                 return
             self.states.pop(uid, None)
-            yield event.plain_result(await self._do_submit(user, pairs))
+            err = self._credit_check(user, len(parsed))
+            if err:
+                yield event.plain_result(err)
+                return
+            pairs = parsed
+        yield event.plain_result("⏳ 正在提交并核对账号密码，请稍候…")
+        yield event.plain_result(await self._do_submit(uid, pairs))
 
     @filter.regex(r"(?s)^学习批量(?:\s+.*)?$")
     async def cmd_batch(self, event: AstrMessageEvent):
