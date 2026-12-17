@@ -29,7 +29,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.6.1"
+PLUGIN_VERSION = "1.6.2"
 KV_KEY = "study_helper_data_v1"
 STATUS_PAGE_SIZE = 20
 
@@ -44,20 +44,22 @@ STATUS_TEXT = {
 }
 ACCOUNT_RE = re.compile(r"^[0-9A-Za-z_.@\-]{3,60}$")
 ACCOUNT_FORMAT_TIP = (
-    "自动识别常见格式：空格/Tab、----、| 分隔，"
-    "也支持带序号、引号括号、一行多个用 & 连接，"
+    "自动识别常见格式：空格/Tab、----、| 分隔，也支持在账号和密码中间加「密码」两字"
+    "（如 13800001111密码Abc123）；支持带序号、引号括号、一行多个用 & 连接，"
     "以及带表头的 Excel 粘贴（Tab 或空格分隔）"
 )
 SUBMIT_ONE_PROMPT = (
-    "📝 请输入账号和密码（例如 13800001111 密码123，也支持 账号----密码 / 账号|密码 / Tab 分隔），"
-    "可直接粘贴 Excel 两列；输入 0 取消"
+    "📝 请输入账号和密码（例如 13800001111 密码123，也支持 账号----密码 / 账号|密码 / "
+    "13800001111密码Abc123（「密码」两字分隔）/ Tab 分隔），可直接粘贴 Excel 两列；输入 0 取消"
 )
 BATCH_INPUT_PROMPT = (
     "📋 请发送账号列表，每行一个（例如 13800001111 密码123），可一次发多行；"
-    "自动识别空格/Tab/----/| 分隔、带序号或表头的 Excel 粘贴，输入 0 取消"
+    "自动识别空格/Tab/----/| 分隔、账号和密码中间加「密码」两字（如 13800001111密码Abc123）、"
+    "带序号或表头的 Excel 粘贴，输入 0 取消"
 )
 CHANGE_PWD_PROMPT = (
-    "🔑 请输入「账号 新密码」（例如 13800001111 新密码456，也支持 账号----新密码 / 账号|新密码 / Tab 分隔），输入 0 取消"
+    "🔑 请输入「账号 新密码」（例如 13800001111 新密码456，也支持 账号----新密码 / 账号|新密码 / "
+    "13800001111密码新密码456 / Tab 分隔），输入 0 取消"
 )
 
 
@@ -163,6 +165,13 @@ USER_HEADER_KEYS = {"账号", "帐号", "用户名", "登录名", "登录账号"
 PWD_HEADER_KEYS = {"登录密码", "初始密码", "密码", "口令", "password", "passwd", "pwd", "pass"}
 _NUMBER_PREFIX_RE = re.compile(
     r"^\s*(?:\(\d{1,3}\)|（\d{1,3}）|\[\d{1,3}\]|【\d{1,3}】|\d{1,3}\s*[\.、\)）]|[①-⑳]|[-*•·–—]\s+)\s*")
+# 账号和密码中间用「密码」两字分隔：13800001111密码Abc123 / 13800001111 密码 Abc123
+# 注意：13800001111 密码123 仍按「账号 + 密码(密码123)」处理，不拆分
+_PWD_MARK_RE = re.compile(
+    r"^(?P<user>[0-9A-Za-z_.@\-]{3,60})(?:"
+    r"密码[ \u3000]*(?P<pwd1>.+)"
+    r"|[ \u3000]+密码[ \u3000]+(?P<pwd2>.+)"
+    r")$")
 _WRAPPERS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"),
              ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ("<", ">"), ("《", "》"))
 
@@ -250,6 +259,18 @@ def _valid_account(user: str) -> bool:
     return bool(ACCOUNT_RE.fullmatch(str(user or "")))
 
 
+def _match_pwd_marker(text: str):
+    """解析「账号密码Abc123」或「账号 密码 Abc123」形式，返回 (账号, 密码) 或 None。"""
+    m = _PWD_MARK_RE.fullmatch(str(text or "").strip())
+    if not m:
+        return None
+    user = _clean_cell(m.group("user"))
+    pwd = _clean_cell(m.group("pwd1") or m.group("pwd2") or "")
+    if _valid_account(user) and pwd:
+        return user, pwd
+    return None
+
+
 def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
     """解析单独一行（或一行里的一个分段），返回 (账号, 密码) 或 None。"""
     line = str(raw_line or "").replace("\ufeff", "").strip()
@@ -309,7 +330,21 @@ def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
             if _valid_account(user) and pwd:
                 return user, pwd
 
-    # 4) 空白分隔：账号 密码（密码可含空格及 # : , ; = 等任意字符）
+    # 4) 账号和密码中间用「密码」两字分隔：13800001111密码Abc123 / 13800001111 密码 Abc123
+    #    支持前面带序号或姓名：1 13800001111密码Abc123 / 张三 13800001111 密码 Abc123
+    marked = _match_pwd_marker(line)
+    if marked:
+        return marked
+    head_ws = line.split(None, 1)
+    if len(head_ws) == 2:
+        head = _clean_cell(head_ws[0])
+        if _is_ordinal(head) or (not _valid_account(head)
+                                 and re.search(r"[\u4e00-\u9fff]", head)):
+            marked = _match_pwd_marker(head_ws[1])
+            if marked:
+                return marked
+
+    # 5) 空白分隔：账号 密码（密码可含空格及 # : , ; = 等任意字符）
     parts = line.split(None, 2)
     if len(parts) == 3 and _is_ordinal(parts[0]) and _valid_account(_clean_cell(parts[1])):
         return _clean_cell(parts[1]), _clean_cell(parts[2])
@@ -328,7 +363,8 @@ def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
 def parse_account_lines(text: str):
     """自动识别常见账号密码格式。返回 (pairs, invalid_lines)；重复账号只保留第一条。
 
-    支持：账号 密码（空格/Tab/全角空格）、账号----密码、账号|密码；
+    支持：账号 密码（空格/Tab/全角空格）、账号----密码、账号|密码、
+          账号密码Abc123 / 账号 密码 Abc123（「密码」两字作分隔）；
           带序号/项目符号、带引号或括号；一行多个用 & 分隔；
           带表头的 Excel 粘贴（Tab 或空格分隔，按表头定位账号/密码列，可含序号等多余列）。
     # # : ： , ， ; ； = 等字符不作为分隔符，避免密码里包含这些字符时误判。
@@ -1179,7 +1215,7 @@ class StudyHelperPlugin(Star):
                 pairs, _invalid = parse_account_lines(text)
                 if not pairs:
                     yield event.plain_result(
-                        "❌ 格式不对，请发送「账号 密码」（例如 13800001111 密码123）。\n" + ACCOUNT_FORMAT_TIP)
+                        "❌ 格式不对，请发送「账号 密码」（例如 13800001111 密码123，也支持 13800001111密码Abc123）。\n" + ACCOUNT_FORMAT_TIP)
                     return
                 st["step"] = None
                 self._touch_state(uid, st)
@@ -1233,7 +1269,7 @@ class StudyHelperPlugin(Star):
             elif step == "change_pwd":
                 parsed, _invalid = parse_account_lines(text)
                 if len(parsed) != 1:
-                    yield event.plain_result("❌ 格式不对，请发送：账号 新密码（例如 13800001111 新密码456），输入 0 取消")
+                    yield event.plain_result("❌ 格式不对，请发送：账号 新密码（例如 13800001111 新密码456，也支持 13800001111密码新密码456），输入 0 取消")
                     return
                 st["step"] = None
                 self._touch_state(uid, st)
@@ -1394,7 +1430,7 @@ class StudyHelperPlugin(Star):
                 return
             parsed, _invalid = parse_account_lines(arg)
             if not parsed:
-                yield event.plain_result("❌ 格式不对，请发送：学习提交 账号 密码（支持空格、Tab、----、| 分隔）")
+                yield event.plain_result("❌ 格式不对，请发送：学习提交 账号 密码（支持空格、Tab、----、|，账号和密码中间也可加「密码」两字）")
                 return
             self._clear_state(uid)
             err = self._credit_check(user, len(parsed))
@@ -1424,7 +1460,7 @@ class StudyHelperPlugin(Star):
                 return
             pairs, invalid = parse_account_lines(arg)
             if not pairs:
-                yield event.plain_result("❌ 没有识别到有效账号，请每行发送一个账号和密码（支持空格、Tab、----、| 分隔）。")
+                yield event.plain_result("❌ 没有识别到有效账号，请每行发送一个账号和密码（支持空格、Tab、----、|，账号和密码中间也可加「密码」两字）。")
                 return
             rate = self.cost_per_account
             estimate = round(rate * len(pairs), 2)
@@ -1457,7 +1493,7 @@ class StudyHelperPlugin(Star):
                 return
             parsed, _invalid = parse_account_lines(arg)
             if len(parsed) != 1:
-                yield event.plain_result("❌ 格式：学习改密 账号 新密码（支持空格、Tab、----、| 分隔）")
+                yield event.plain_result("❌ 格式：学习改密 账号 新密码（支持空格、Tab、----、|，账号和密码中间也可加「密码」两字）")
                 return
             self._clear_state(uid)
         yield event.plain_result(await self._do_change_password(uid, parsed[0][0], parsed[0][1]))
