@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """学习助手 · AstrBot 插件
-提交培训账号到学习助手网页版（Docker），含授权与积分计费：
-提交 / 批量提交 / 改密 / 查询学习情况 / 积分；管理员可按序号授权与调分。
-提交后自动核对密码并提醒；重复跳过不扣费（由 verify_password 开关控制）。
+
+把培训学习账号提交到「全员培训 · 学习助手」网页版（Docker），并带授权与积分计费：
+  · 提交账号（单个 / 批量，每行一个「账号 密码」）
+  · 修改指定账号密码
+  · 查询学习情况（分页总览：管理员可查全部账号，普通用户仅自己提交的账号）
+  · 查询指定账号学习情况（管理员可查任意账号，普通用户仅自己提交的账号）
+  · 查询积分余额
+  · 管理员：授权 / 取消授权 / 加分 / 扣分 / 设分 / 用户列表
+
+计费：每提交成功 1 个账号扣 cost_per_account 个积分（默认 1.5，可在 AstrBot WebUI 插件配置里改）；
+      重复提交被服务器跳过（已在排队 / 运行 / 休眠中）的不扣分。
+核对：提交后立即核对账号密码是否正确，并在聊天窗口提醒核对结果（由 verify_password 配置开关控制）。
 """
 
 from __future__ import annotations
@@ -27,7 +36,7 @@ STATUS_PAGE_SIZE = 20
 STATUS_TEXT = {
     "pending": "待开始",
     "checking": "校验中",
-    "running": "进行中",
+    "running": "正在进行",
     "done": "已完成",
     "failed": "失败",
     "sleeping": "休眠中",
@@ -48,8 +57,10 @@ CHANGE_PWD_PROMPT = (
     "🔑 发送「账号 新密码」（如 13800001111 新密码456；支持空格/Tab、----、|、「密码」两字分隔），输入 0 取消"
 )
 
+
 class StudyError(Exception):
     """调用学习助手接口失败（消息直接给用户看）。"""
+
 
 class StudyClient:
     """学习助手网页版 HTTP 客户端：cookie 会话，遇到 401 自动登录重试一次。"""
@@ -70,9 +81,9 @@ class StudyClient:
 
     def login(self):
         if not self.base:
-            raise StudyError("插件未配置学习助手地址（study_api_base）")
+            raise StudyError("插件还没配置「学习助手服务地址」(study_api_base)")
         if not self.username or not self.password:
-            raise StudyError("插件未配置学习助手管理员账号密码")
+            raise StudyError("插件还没配置学习助手的管理账号/密码（study_admin_user / study_admin_password）")
         try:
             resp = self.session.post(
                 self.base + "/api/login",
@@ -85,25 +96,25 @@ class StudyClient:
         if resp.status_code != 200 or not data.get("ok"):
             msg = data.get("message") or f"HTTP {resp.status_code}"
             if data.get("need_setup"):
-                msg = "学习助手未设置管理员，请先打开网页完成设置"
+                msg = "学习助手还没设置管理员账号，请先打开网页完成首次设置"
             raise StudyError(f"登录学习助手失败：{msg}")
 
     def _request(self, method: str, path: str, *, json_body=None, retry_login: bool = True,
                  timeout: float | None = None):
         if not self.base:
-            raise StudyError("插件未配置学习助手地址（study_api_base）")
+            raise StudyError("插件还没配置「学习助手服务地址」(study_api_base)")
         tmo = timeout if timeout else self.timeout
         try:
             resp = self.session.request(method, self.base + path, json=json_body,
                                         timeout=tmo)
         except requests.Timeout as exc:
-            raise StudyError("请求超时，账号可能仍在处理，请稍后发「学习查询」确认") from exc
+            raise StudyError("请求学习助手超时了，账号可能还在核对/提交，请稍后发送「学习查询」确认") from exc
         except requests.RequestException as exc:
             raise StudyError(f"连接学习助手失败：{exc}") from exc
         if resp.status_code == 401 and retry_login:
             data = self._json(resp)
             if data.get("need_setup"):
-                raise StudyError("学习助手未设置管理员，请先打开网页完成设置")
+                raise StudyError("学习助手还没设置管理员账号，请先打开网页完成首次设置")
             self.login()
             return self._request(method, path, json_body=json_body, retry_login=False,
                                  timeout=timeout)
@@ -135,11 +146,13 @@ class StudyClient:
             raise StudyError(data.get("message") or f"修改密码失败（HTTP {resp.status_code}）")
         return data
 
+
 def _to_float(value, default: float = 0.0) -> float:
     try:
         return float(value)
     except (TypeError, ValueError):
         return default
+
 
 USER_HEADER_KEYS = {"账号", "帐号", "用户名", "登录名", "登录账号", "用户账号",
                     "手机号", "手机号码", "手机", "电话", "学号", "工号",
@@ -157,6 +170,7 @@ _PWD_MARK_RE = re.compile(
 _WRAPPERS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"),
              ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ("<", ">"), ("《", "》"))
 
+
 def _clean_cell(value) -> str:
     text = str(value or "").replace("\ufeff", "").strip()
     changed = True
@@ -170,6 +184,7 @@ def _clean_cell(value) -> str:
                     changed = True
                     break
     return text.strip()
+
 
 def _norm_header(cell: str) -> str:
     text = _clean_cell(cell).lower()
@@ -207,11 +222,13 @@ def _find_header(cells: list[str]):
         return user_idx, pwd_idx
     return None
 
+
 def _detect_table_delim(line: str) -> str:
     for delim in ("\t", "|", "｜"):
         if delim in line:
             return delim
     return "space"
+
 
 def _split_table_cells(line: str, delim: str | None = None) -> list[str]:
     if delim == "space":
@@ -227,12 +244,15 @@ def _split_table_cells(line: str, delim: str | None = None) -> list[str]:
             continue
     return [c.strip() for c in line.split()]
 
+
 def _is_ordinal(value: str) -> bool:
     text = _clean_cell(value)
     return text.isdigit() and 1 <= int(text) <= 99999 and len(text) <= 5
 
+
 def _valid_account(user: str) -> bool:
     return bool(ACCOUNT_RE.fullmatch(str(user or "")))
+
 
 def _match_pwd_marker(text: str):
     """解析「账号密码Abc123」或「账号 密码 Abc123」形式，返回 (账号, 密码) 或 None。"""
@@ -244,6 +264,7 @@ def _match_pwd_marker(text: str):
     if _valid_account(user) and pwd:
         return user, pwd
     return None
+
 
 def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
     """解析单独一行（或一行里的一个分段），返回 (账号, 密码) 或 None。"""
@@ -333,6 +354,7 @@ def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
             return user, pwd
     return None
 
+
 def parse_account_lines(text: str):
     """自动识别常见账号密码格式。返回 (pairs, invalid_lines)；重复账号只保留第一条。
 
@@ -399,6 +421,7 @@ def parse_account_lines(text: str):
             seen.add(user)
             pairs.append((user, pwd))
     return pairs, invalid
+
 
 class StudyHelperPlugin(Star):
     def __init__(self, context: Context, config: dict = None):
@@ -571,7 +594,8 @@ class StudyHelperPlugin(Star):
 
     @staticmethod
     def _deny_msg(uid: str) -> str:
-        return "⛔ 你还没有使用授权。\n请联系管理员发送「学习管理」→ 2️⃣ 授权用户。"
+        return (f"⛔ 你还没有使用授权。\n"
+                f"请联系管理员发送「学习管理」打开管理面板，选择 2️⃣ 授权用户。")
 
     # ---------------------------------------------------------------- 状态
     def _remember_event(self, event: AstrMessageEvent) -> str:
@@ -608,8 +632,8 @@ class StudyHelperPlugin(Star):
         return f"{int(round(sec))} 秒"
 
     def _timeout_notice_text(self) -> str:
-        return (f"⏰ 操作超时（超过 {self._timeout_desc()}未操作），已自动退出当前对话。\n"
-                "请重新发送「学习」打开主菜单（管理员发「学习管理」打开管理面板）。")
+        return (f"⏰ 学习助手操作超时（超过 {self._timeout_desc()}未操作），已自动退出当前对话。\n"
+                "需要继续请重新发送「学习」打开主菜单（管理员发送「学习管理」打开管理面板）。")
 
     async def _send_timeout_notice(self, umo: str):
         if not umo:
@@ -619,7 +643,7 @@ class StudyHelperPlugin(Star):
             if inspect.isawaitable(result):
                 await result
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"发送超时提醒失败: {exc}")
+            logger.warning(f"发送学习助手超时提醒失败: {exc}")
 
     def _schedule_timeout(self, uid: str, st: dict):
         self._cancel_timeout(uid)
@@ -692,25 +716,25 @@ class StudyHelperPlugin(Star):
         is_admin = self._is_admin(uid) if uid else False
         return "\n".join([
             "📚 学习助手 · 主菜单",
-            f"💰 积分：{self._fmt(self._credits(user))} 分（每账号 {self.cost_per_account:.2f} 分）",
+            f"💰 积分余额：{self._fmt(self._credits(user))} 分（每账号 {self.cost_per_account:.2f} 分）",
             "",
             "1️⃣ 提交账号",
             "2️⃣ 批量提交",
-            "3️⃣ 修改密码",
-            "4️⃣ 学习情况" + ("（全部）" if is_admin else "（我的）"),
-            "5️⃣ 查指定账号",
-            "6️⃣ 积分余额",
+            "3️⃣ 修改指定账号密码",
+            "4️⃣ 查询学习情况" + ("（全部账号）" if is_admin else "（我的账号）"),
+            "5️⃣ 查询指定账号学习情况",
+            "6️⃣ 查询积分余额",
             "0️⃣ 退出",
         ])
 
     def _credits_text(self, user: dict) -> str:
         balance = self._credits(user)
         return "\n".join([
-            "💰 积分：" + ("无限" if balance == -1 else f"{balance:.2f} 分"),
-            "授权：" + ("已授权 ✅" if user.get("authorized") else "未授权 ⛔"),
-            f"计费：每账号 {self.cost_per_account:.2f} 分（重复跳过不扣）",
+            "💰 积分余额：" + ("无限" if balance == -1 else f"{balance:.2f} 分"),
+            "授权状态：" + ("已授权 ✅" if user.get("authorized") else "未授权 ⛔"),
+            f"计费标准：每提交 1 个账号扣 {self.cost_per_account:.2f} 分（重复跳过不扣）",
             f"累计提交：{int(user.get('submitted') or 0)} 个，"
-            f"消耗 {_to_float(user.get('spent')):.2f} 分",
+            f"累计消耗 {_to_float(user.get('spent')):.2f} 分",
         ])
 
     # ------------------------------------------------------------ 业务操作
@@ -721,11 +745,11 @@ class StudyHelperPlugin(Star):
             user = await self._user(uid)
         account = str(account or "").strip()
         if not account:
-            return "❌ 请提供账号"
+            return "❌ 请提供要查询的账号"
         is_admin = self._is_admin(uid)
         owned = set(self._user_accounts(user))
         if not is_admin and account not in owned:
-            return f"❌ 无权查看 {account}：仅可查自己提交的账号"
+            return f"❌ 无权查看账号 {account}：普通用户只能查询自己提交的账号"
         try:
             data = await asyncio.to_thread(self._client().state)
         except StudyError as exc:
@@ -736,7 +760,7 @@ class StudyHelperPlugin(Star):
                         if str(a.get("username") or "").strip() in owned]
         acc = next((a for a in accounts if str(a.get("username")) == account), None)
         if not acc:
-            return f"❌ 没有账号 {account}（可能未提交成功）"
+            return f"❌ 学习助手里没有账号 {account}（可能还没提交成功）"
         lines = [
             f"📖 学习情况 · {acc.get('username')}",
             f"状态：{STATUS_TEXT.get(acc.get('status'), acc.get('status'))}",
@@ -772,7 +796,7 @@ class StudyHelperPlugin(Star):
                         if str(a.get("username") or "").strip() in owned]
         if is_admin:
             st = data.get("stats") or {}
-            title = "📊 全部账号总览（管理员）"
+            title = "📊 全部账号学习情况总览（管理员）"
         else:
             st = {
                 "total": len(accounts),
@@ -784,7 +808,7 @@ class StudyHelperPlugin(Star):
                 "stopped": sum(1 for a in accounts if a.get("status") == "stopped"),
                 "failed": sum(1 for a in accounts if a.get("status") == "failed"),
             }
-            title = "📊 我的账号总览"
+            title = "📊 我的学习情况总览（仅显示你提交的账号）"
         lines = [
             title,
             f"共 {st.get('total', 0)} 个账号：已完成 {st.get('done', 0)} · 进行中 {st.get('running', 0)}"
@@ -792,7 +816,7 @@ class StudyHelperPlugin(Star):
             f" · 休眠 {st.get('sleeping', 0)} · 已停止 {st.get('stopped', 0)} · 失败 {st.get('failed', 0)}",
         ]
         if not accounts:
-            lines.append("（暂无账号）" if is_admin else "（你还没提交过账号）")
+            lines.append("（还没有账号）" if is_admin else "（你还没有提交过账号）")
             return "\n".join(lines), 1, 1
         total_accounts = len(accounts)
         total_pages = max(1, (total_accounts + STATUS_PAGE_SIZE - 1) // STATUS_PAGE_SIZE)
@@ -814,12 +838,12 @@ class StudyHelperPlugin(Star):
         if total_pages > 1:
             lines.append(f"— 第 {page}/{total_pages} 页（每页 {STATUS_PAGE_SIZE} 个，共 {total_accounts} 个）—")
             if page >= total_pages:
-                lines.append("已是最后一页，回复「上一页」或 0 返回主菜单")
+                lines.append("已经是最后一页；回复「上一页」返回，发送 0 返回主菜单")
             elif page <= 1:
-                lines.append("回复「下一页」翻页，0 返回主菜单")
+                lines.append("回复「下一页」查看后面的账号，发送 0 返回主菜单")
             else:
-                lines.append("「下一页」/「上一页」翻页，0 返回主菜单")
-            lines.append("也可直接发送账号查详情")
+                lines.append("回复「下一页」/「上一页」翻页，发送 0 返回主菜单")
+            lines.append("也可以直接发送要查询的账号查看详情")
         else:
             lines.append("查单个账号：发送「学习查询 账号」，或「学习」→ 5️⃣")
         return "\n".join(lines), page, total_pages
@@ -841,8 +865,8 @@ class StudyHelperPlugin(Star):
             return ""
         balance = self._credits(user)
         can = 0 if balance <= 0 or rate <= 0 else int((balance + 1e-9) // rate)
-        return (f"❌ 积分不足：{count} 个需 {need:.2f} 分，余额 {self._fmt(balance)} 分，"
-                f"最多再交 {can} 个。")
+        return (f"❌ 积分不足：提交 {count} 个账号需要 {need:.2f} 分，当前余额 "
+                f"{self._fmt(balance)} 分，最多还能提交 {can} 个。")
 
     @staticmethod
     def _format_verifications(results: list[dict]) -> str:
@@ -863,7 +887,7 @@ class StudyHelperPlugin(Star):
                 return f"❌ {username}：{msg}"
             return f"⚠️ {username}：{msg}"
 
-        lines = ["🔍 密码核对："]
+        lines = ["🔍 账号密码核对结果："]
         items = [r for r in (results or []) if isinstance(r, dict)]
         skipped = [r for r in items if r.get("state") == "skipped"]
         checked = [r for r in items if r.get("state") != "skipped"]
@@ -882,9 +906,9 @@ class StudyHelperPlugin(Star):
             for r in others:
                 lines.append(line_of(r))
         if skipped:
-            lines.append(f"⏭️ 已跳过 {len(skipped)} 个（不扣积分）")
+            lines.append(f"⏭️ 已在学习列表中跳过：{len(skipped)} 个（不扣积分）")
         if any(r.get("ok") is False for r in checked):
-            lines.append("❗ 密码有误请发「学习改密 账号 新密码」")
+            lines.append("❗ 密码不正确的账号请核对后发送「学习改密 账号 新密码」修改")
         return "\n".join(lines)
 
     async def _do_submit(self, uid: str, pairs: list[tuple[str, str]]) -> str:
@@ -903,8 +927,8 @@ class StudyHelperPlugin(Star):
                 if not self._enough(user, estimate):
                     balance = self._credits(user)
                     can = 0 if balance <= 0 or rate <= 0 else int((balance + 1e-9) // rate)
-                    return (f"❌ 积分不足：{count} 个需 {estimate:.2f} 分，"
-                            f"余额 {self._fmt(balance)} 分，最多再交 {can} 个。")
+                    return (f"❌ 积分不足：提交 {count} 个账号需要 {estimate:.2f} 分，"
+                            f"当前余额 {self._fmt(balance)} 分，最多还能提交 {can} 个。")
             text = "\n".join(f"{u} {p}" for u, p in pairs)
             verify = self.verify_password
             wait = None
@@ -935,20 +959,20 @@ class StudyHelperPlugin(Star):
 
         lines = []
         if billable > 0:
-            lines.append(f"✅ 已提交 {billable} 个（新增 {added}，重新排队 {requeued}）")
-            lines.append(f"💰 扣 {cost:.2f} 分，余额 {self._fmt(balance)} 分")
+            lines.append(f"✅ 已提交 {billable} 个账号到学习助手（新增 {added} 个，重新排队 {requeued} 个）")
+            lines.append(f"💰 扣除 {cost:.2f} 积分，余额 {self._fmt(balance)} 分")
         else:
-            lines.append("ℹ️ 账号已在学习列表中，本次未提交，不扣积分。")
+            lines.append("ℹ️ 这些账号已在学习列表中（待开始 / 进行中 / 休眠中），本次没有新提交，不扣积分。")
         if skipped:
-            lines.append(f"（跳过 {skipped} 个已在队列中的账号）")
+            lines.append(f"（跳过 {skipped} 个已在排队 / 运行 / 休眠中的账号）")
         if verify:
             verifications = res.get("verifications")
             if isinstance(verifications, list) and verifications:
                 lines.append(self._format_verifications(verifications))
             else:
-                lines.append("ℹ️ 当前版本不支持密码核对，请更新学习助手镜像。")
+                lines.append("ℹ️ 当前学习助手版本不支持账号密码核对（请更新学习助手镜像到最新版）。")
         if billable > 0:
-            lines.append("学习将自动开始，发「学习查询」看进度。")
+            lines.append("学习会自动开始。发送「学习查询」查看进度。")
         return "\n".join(lines)
 
     async def _do_change_password(self, uid: str, account: str, new_password: str) -> str:
@@ -959,14 +983,14 @@ class StudyHelperPlugin(Star):
             if not self._allowed(uid, user):
                 return self._deny_msg(uid)
             if not self._is_admin(uid) and account not in set(self._user_accounts(user)):
-                return f"❌ 无权修改 {account}：仅可改自己提交的账号"
+                return f"❌ 无权修改账号 {account}：普通用户只能修改自己提交的账号"
         try:
             res = await asyncio.to_thread(self._client().change_password, account, new_password)
         except StudyError as exc:
             return f"❌ {exc}"
-        msg = f"✅ 已修改 {account} 的密码。"
+        msg = f"✅ 已修改账号 {account} 的登录密码。"
         if res.get("requeued"):
-            msg += "\n未完成的课程已重新排队。"
+            msg += "\n该账号之前未完成，已重新排队开始学习。"
         return msg
 
     async def _menu_after_submit(self, uid: str) -> str | None:
@@ -1009,7 +1033,7 @@ class StudyHelperPlugin(Star):
                 return
             if text == "0":
                 self._clear_state(uid)
-                yield event.plain_result("👋 已退出主菜单")
+                yield event.plain_result("👋 已退出学习助手菜单")
             elif text == "1":
                 self._set_state(uid, menu="main", step="submit_one")
                 yield event.plain_result(SUBMIT_ONE_PROMPT)
@@ -1030,13 +1054,13 @@ class StudyHelperPlugin(Star):
                 yield event.plain_result(result)
             elif text == "5":
                 self._set_state(uid, menu="main", step="query_account")
-                yield event.plain_result("🔎 发送要查询的账号（如 13800001111），0 取消")
+                yield event.plain_result("🔎 请输入要查询的账号（例如 13800001111），输入 0 取消")
             elif text == "6":
                 st["step"] = None
                 self._touch_state(uid, st)
                 yield event.plain_result(self._credits_text(user))
             else:
-                yield event.plain_result("❌ 无此选项，请回复 0-6")
+                yield event.plain_result("❌ 没有这个选项，请回复 0-6")
 
     @filter.regex(r"^\d+$")
     async def on_admin_number(self, event: AstrMessageEvent):
@@ -1048,7 +1072,7 @@ class StudyHelperPlugin(Star):
         text = (event.message_str or "").strip()
         if not self._is_admin(uid):
             self._clear_state(uid)
-            yield event.plain_result("⛔ 仅管理员可用")
+            yield event.plain_result("⛔ 仅管理员可用。")
             return
         if text == "0":
             self._clear_state(uid)
@@ -1066,12 +1090,12 @@ class StudyHelperPlugin(Star):
             picker, uids = self._admin_users_picker(users)
             if not uids:
                 self._set_state(uid, menu="admin", step="admin_auth_qq")
-                yield event.plain_result("👤 发送要授权的 QQ 号，0 取消")
+                yield event.plain_result("👤 请输入要授权的 QQ 号，输入 0 取消")
             else:
                 self._set_state(uid, menu="admin", step="admin_auth_select", data={"uids": uids})
                 yield event.plain_result(
-                    "选择要授权的用户序号（新用户直接发 QQ 号）：\n" + picker +
-                    "\n输入序号或 QQ 号，0 取消：")
+                    "请选择要授权的用户序号（新用户直接输入 QQ 号）：\n" + picker +
+                    "\n请输入序号或 QQ 号，输入 0 取消：")
             return
 
         if text == "3":
@@ -1082,7 +1106,7 @@ class StudyHelperPlugin(Star):
             else:
                 self._set_state(uid, menu="admin", step="admin_revoke_select", data={"uids": uids})
                 yield event.plain_result(
-                    "选择要取消授权的序号：\n" + picker + "\n输入序号，0 取消：")
+                    "请选择要取消授权的用户序号：\n" + picker + "\n请输入序号，输入 0 取消：")
             return
 
         action_map = {
@@ -1094,15 +1118,15 @@ class StudyHelperPlugin(Star):
             step_name, label = action_map[text]
             picker, uids = self._admin_users_picker(users)
             if not uids:
-                yield event.plain_result("📭 暂无用户，请先选 2️⃣ 授权用户")
+                yield event.plain_result("📭 暂无用户记录，请先选择 2️⃣ 授权用户")
                 yield event.plain_result(await self._admin_menu_text())
                 return
             self._set_state(uid, menu="admin", step=step_name, data={"uids": uids})
             yield event.plain_result(
-                f"选择要{label}的序号：\n" + picker + "\n输入序号，0 取消：")
+                f"请选择要{label}的用户序号：\n" + picker + "\n请输入序号，输入 0 取消：")
             return
 
-        yield event.plain_result("❌ 无此选项，请回复 0-6")
+        yield event.plain_result("❌ 没有这个选项，请回复 0-6")
 
     # ------------------------------------------------------------ 交互输入
     @filter.regex(r"(?s)^.+$")
@@ -1158,7 +1182,7 @@ class StudyHelperPlugin(Star):
             if step == "query_account":
                 account = text.strip()
                 if not ACCOUNT_RE.fullmatch(account):
-                    yield event.plain_result("❌ 账号格式不对，请重发，0 取消")
+                    yield event.plain_result("❌ 账号格式不对，请发送要查询的账号（例如 13800001111），输入 0 取消")
                     return
                 st["step"] = None
                 self._touch_state(uid, st)
@@ -1179,14 +1203,14 @@ class StudyHelperPlugin(Star):
                     query_account = text.strip()
                 else:
                     yield event.plain_result(
-                        "❌ 没看懂：回复「下一页」/「上一页」，或发账号查详情，0 返回主菜单")
+                        "❌ 没有看懂。回复「下一页」/「上一页」翻页，直接发送要查询的账号查看详情，发送 0 返回主菜单")
                     return
 
             elif step == "submit_one":
                 pairs, _invalid = parse_account_lines(text)
                 if not pairs:
                     yield event.plain_result(
-                        "❌ 格式不对，请发「账号 密码」，如 13800001111 密码123。\n" + ACCOUNT_FORMAT_TIP)
+                        "❌ 格式不对，请发送「账号 密码」（例如 13800001111 密码123，也支持 13800001111密码Abc123）。\n" + ACCOUNT_FORMAT_TIP)
                     return
                 st["step"] = None
                 self._touch_state(uid, st)
@@ -1200,7 +1224,7 @@ class StudyHelperPlugin(Star):
                 pairs, invalid = parse_account_lines(text)
                 if not pairs:
                     yield event.plain_result(
-                        "❌ 未识别到账号，请重发（每行「账号 密码」），0 取消。\n" + ACCOUNT_FORMAT_TIP)
+                        "❌ 没有识别到有效账号，请重新发送（每行一个账号和密码），或发送 0 取消。\n" + ACCOUNT_FORMAT_TIP)
                     return
                 rate = self.cost_per_account
                 estimate = round(rate * len(pairs), 2)
@@ -1208,28 +1232,28 @@ class StudyHelperPlugin(Star):
                     balance = self._credits(user)
                     can = 0 if balance <= 0 or rate <= 0 else int((balance + 1e-9) // rate)
                     yield event.plain_result(
-                        f"❌ 积分不足：{len(pairs)} 个需 {estimate:.2f} 分，余额 "
-                        f"{self._fmt(balance)} 分，最多再交 {can} 个。")
+                        f"❌ 积分不足：{len(pairs)} 个账号需要 {estimate:.2f} 分，当前余额 "
+                        f"{self._fmt(balance)} 分，最多还能提交 {can} 个。")
                     return
                 st["data"] = {"pairs": pairs, "invalid": invalid}
                 st["step"] = "batch_confirm"
                 self._touch_state(uid, st)
                 extra = f"（{len(invalid)} 行格式不对将忽略）" if invalid else ""
                 yield event.plain_result(
-                    f"📋 识别到 {len(pairs)} 个账号{extra}\n"
-                    f"预计扣 {estimate:.2f} 分，余额 {self._fmt(self._credits(user))} 分。\n"
-                    f"回复「确认」提交，或「取消」。")
+                    f"📋 共识别 {len(pairs)} 个有效账号{extra}\n"
+                    f"预计扣除 {estimate:.2f} 分，当前余额 {self._fmt(self._credits(user))} 分。\n"
+                    f"回复「确认」提交，回复「取消」退出。")
 
             elif step == "batch_confirm":
                 if text.lower() not in ("确认", "确定", "y", "yes", "是"):
-                    yield event.plain_result("未提交。回复「确认」或「取消」。")
+                    yield event.plain_result("未提交。回复「确认」提交，或回复「取消」退出。")
                     return
                 pairs = (st.get("data") or {}).get("pairs") or []
                 st["step"] = None
                 st["data"] = {}
                 self._touch_state(uid, st)
                 if not pairs:
-                    yield event.plain_result("❌ 没有待提交账号，请重新选择菜单。")
+                    yield event.plain_result("❌ 没有待提交的账号，请重新选择菜单。")
                     return
                 err = self._credit_check(user, len(pairs))
                 if err:
@@ -1240,7 +1264,7 @@ class StudyHelperPlugin(Star):
             elif step == "change_pwd":
                 parsed, _invalid = parse_account_lines(text)
                 if len(parsed) != 1:
-                    yield event.plain_result("❌ 格式不对，请发「账号 新密码」（如 13800001111 新密码456），0 取消")
+                    yield event.plain_result("❌ 格式不对，请发送：账号 新密码（例如 13800001111 新密码456，也支持 13800001111密码新密码456），输入 0 取消")
                     return
                 st["step"] = None
                 self._touch_state(uid, st)
@@ -1249,7 +1273,7 @@ class StudyHelperPlugin(Star):
             elif str(step).startswith("admin_"):
                 if not self._is_admin(uid):
                     self._clear_state(uid)
-                    yield event.plain_result("⛔ 仅管理员可用")
+                    yield event.plain_result("⛔ 仅管理员可用。")
                     return
                 data_state = st.get("data") or {}
                 uids = data_state.get("uids") or []
@@ -1257,7 +1281,7 @@ class StudyHelperPlugin(Star):
                 if step == "admin_auth_qq":
                     target = text.strip()
                     if not self._qq_re.fullmatch(target):
-                        yield event.plain_result("❌ QQ 号不对，请重输，0 取消")
+                        yield event.plain_result("❌ QQ 号格式不对，请重新输入，或输入 0 取消")
                         return
                     st["step"] = None
                     self._touch_state(uid, st)
@@ -1279,13 +1303,13 @@ class StudyHelperPlugin(Star):
                         admin_action = ("auth", text)
                     else:
                         yield event.plain_result(
-                            f"❌ 序号超范围，请输入 1-{len(uids)}，或直接发新 QQ 号")
+                            f"❌ 序号无效，请输入 1 到 {len(uids)} 之间的数字，或直接输入新 QQ 号")
                         return
 
                 elif step in ("admin_revoke_select", "admin_set_select", "admin_add_select", "admin_sub_select"):
                     if not text.isdigit() or not (1 <= int(text) <= len(uids)):
                         yield event.plain_result(
-                            f"❌ 序号超范围，请输入 1-{len(uids)}，0 取消")
+                            f"❌ 序号无效，请输入 1 到 {len(uids)} 之间的数字，输入 0 取消")
                         return
                     target = uids[int(text) - 1]
                     if step == "admin_revoke_select":
@@ -1296,7 +1320,7 @@ class StudyHelperPlugin(Star):
                         all_data = await self._load_all()
                         target_user = (all_data.get("users") or {}).get(target)
                         if not isinstance(target_user, dict):
-                            yield event.plain_result("❌ 用户不存在，请重试")
+                            yield event.plain_result("❌ 该用户已不存在，请重新操作")
                             return
                         data_state["uid"] = target
                         st["data"] = data_state
@@ -1305,16 +1329,16 @@ class StudyHelperPlugin(Star):
                         if step == "admin_set_select":
                             st["step"] = "admin_set_value"
                             yield event.plain_result(
-                                f"已选 {target}（当前积分 {cur_text}）\n"
-                                "输入新积分（-1 不限，「取消」退出）：")
+                                f"已选择用户 {target}（当前积分 {cur_text}）\n"
+                                "请输入新的积分（输入 -1 表示不限，发送「取消」退出）：")
                         elif step == "admin_add_select":
                             st["step"] = "admin_add_value"
                             yield event.plain_result(
-                                f"已选 {target}（当前积分 {cur_text}）\n输入要增加的积分，0 取消：")
+                                f"已选择用户 {target}（当前积分 {cur_text}）\n请输入要增加的积分，输入 0 取消：")
                         else:
                             st["step"] = "admin_sub_value"
                             yield event.plain_result(
-                                f"已选 {target}（当前积分 {cur_text}）\n输入要扣除的积分，0 取消：")
+                                f"已选择用户 {target}（当前积分 {cur_text}）\n请输入要扣除的积分，输入 0 取消：")
                         return
 
                 elif step in ("admin_set_value", "admin_add_value", "admin_sub_value"):
@@ -1322,21 +1346,21 @@ class StudyHelperPlugin(Star):
                     if not target:
                         st["step"] = None
                         self._touch_state(uid, st)
-                        yield event.plain_result("❌ 未选择用户，请重试")
+                        yield event.plain_result("❌ 未选择用户，请重新操作")
                         return
                     try:
                         amount = float(text)
                     except ValueError:
-                        yield event.plain_result("❌ 积分须为数字")
+                        yield event.plain_result("❌ 积分必须是数字")
                         return
                     if step == "admin_set_value":
                         if amount != -1 and amount < 0:
-                            yield event.plain_result("❌ 仅支持 -1（不限）或 0 及以上")
+                            yield event.plain_result("❌ 积分只能填 -1（不限）或 0 以上的数字")
                             return
                         op = "set"
                     else:
                         if amount <= 0:
-                            yield event.plain_result("❌ 数量须大于 0")
+                            yield event.plain_result("❌ 数量必须大于 0")
                             return
                         op = "add" if step == "admin_add_value" else "sub"
                     st["step"] = None
@@ -1363,7 +1387,7 @@ class StudyHelperPlugin(Star):
             return
 
         if submit_pairs:
-            yield event.plain_result("⏳ 提交并核对密码中…")
+            yield event.plain_result("⏳ 正在提交并核对账号密码，请稍候…")
             yield event.plain_result(await self._do_submit(uid, submit_pairs))
             menu = await self._menu_after_submit(uid)
             if menu:
@@ -1401,7 +1425,7 @@ class StudyHelperPlugin(Star):
                 return
             parsed, _invalid = parse_account_lines(arg)
             if not parsed:
-                yield event.plain_result("❌ 格式不对，请发：学习提交 账号 密码（支持空格/Tab、----、|、「密码」两字分隔）")
+                yield event.plain_result("❌ 格式不对，请发送：学习提交 账号 密码（支持空格、Tab、----、|，账号和密码中间也可加「密码」两字）")
                 return
             self._clear_state(uid)
             err = self._credit_check(user, len(parsed))
@@ -1409,7 +1433,7 @@ class StudyHelperPlugin(Star):
                 yield event.plain_result(err)
                 return
             pairs = parsed
-        yield event.plain_result("⏳ 提交并核对密码中…")
+        yield event.plain_result("⏳ 正在提交并核对账号密码，请稍候…")
         yield event.plain_result(await self._do_submit(uid, pairs))
         menu = await self._menu_after_submit(uid)
         if menu:
@@ -1431,22 +1455,22 @@ class StudyHelperPlugin(Star):
                 return
             pairs, invalid = parse_account_lines(arg)
             if not pairs:
-                yield event.plain_result("❌ 未识别到账号，请每行发一个「账号 密码」（支持空格/Tab、----、|、「密码」两字分隔）。")
+                yield event.plain_result("❌ 没有识别到有效账号，请每行发送一个账号和密码（支持空格、Tab、----、|，账号和密码中间也可加「密码」两字）。")
                 return
             rate = self.cost_per_account
             estimate = round(rate * len(pairs), 2)
             if not self._enough(user, estimate):
                 yield event.plain_result(
-                    f"❌ 积分不足：{len(pairs)} 个需 {estimate:.2f} 分，"
-                    f"余额 {self._fmt(self._credits(user))} 分。")
+                    f"❌ 积分不足：{len(pairs)} 个账号需要 {estimate:.2f} 分，当前余额 "
+                    f"{self._fmt(self._credits(user))} 分。")
                 return
             self._set_state(uid, menu="main", step="batch_confirm",
                             data={"pairs": pairs, "invalid": invalid})
             extra = f"（{len(invalid)} 行格式不对将忽略）" if invalid else ""
             yield event.plain_result(
-                f"📋 识别到 {len(pairs)} 个账号{extra}\n"
-                f"预计扣 {estimate:.2f} 分，余额 {self._fmt(self._credits(user))} 分。\n"
-                f"回复「确认」提交，或「取消」。")
+                f"📋 共识别 {len(pairs)} 个有效账号{extra}\n"
+                f"预计扣除 {estimate:.2f} 分，当前余额 {self._fmt(self._credits(user))} 分。\n"
+                f"回复「确认」提交，回复「取消」退出。")
 
     @filter.regex(r"^学习改密(?:\s+.*)?$")
     async def cmd_change_pwd(self, event: AstrMessageEvent):
@@ -1464,7 +1488,7 @@ class StudyHelperPlugin(Star):
                 return
             parsed, _invalid = parse_account_lines(arg)
             if len(parsed) != 1:
-                yield event.plain_result("❌ 格式：学习改密 账号 新密码（支持空格/Tab、----、|、「密码」两字分隔）")
+                yield event.plain_result("❌ 格式：学习改密 账号 新密码（支持空格、Tab、----、|，账号和密码中间也可加「密码」两字）")
                 return
             self._clear_state(uid)
         yield event.plain_result(await self._do_change_password(uid, parsed[0][0], parsed[0][1]))
@@ -1528,13 +1552,13 @@ class StudyHelperPlugin(Star):
                         total += c
         return "\n".join([
             "🛠 学习助手 · 管理面板",
-            f"👥 用户 {len(users)} ｜ 已授权 {auth_n} ｜ 积分 {total:.2f}",
-            f"💰 每账号 {self.cost_per_account:.2f} 分",
+            f"👥 用户：{len(users)} ｜ 已授权：{auth_n} ｜ 积分合计：{total:.2f}",
+            f"💰 当前计费：每账号 {self.cost_per_account:.2f} 分",
             "",
-            "1️⃣ 查看用户",
+            "1️⃣ 查看所有用户",
             "2️⃣ 授权用户",
             "3️⃣ 取消授权",
-            "4️⃣ 设积分（-1 不限）",
+            "4️⃣ 修改积分（-1 为不限）",
             "5️⃣ 增加积分",
             "6️⃣ 扣除积分",
             "0️⃣ 退出",
@@ -1543,14 +1567,14 @@ class StudyHelperPlugin(Star):
     async def _admin_users_text(self) -> str:
         users = await self._admin_users()
         if not users:
-            return "📭 暂无用户记录。"
-        lines = [f"👥 用户列表（{len(users)} 个）"]
+            return "📭 还没有用户记录。"
+        lines = [f"👥 用户列表（共 {len(users)} 个）"]
         for i, (qq, u) in enumerate(users.items(), 1):
             if not isinstance(u, dict):
                 continue
             lines.append(
                 f"{self._num_emoji(i)} QQ {qq} · {'已授权' if u.get('authorized') else '未授权'}"
-                f" · 积分 {self._fmt(u.get('credits'))} · 已交 {int(u.get('submitted') or 0)} 个")
+                f" · 积分 {self._fmt(u.get('credits'))} · 累计提交 {int(u.get('submitted') or 0)} 个")
         return "\n".join(lines)
 
     async def _admin_do_authorize(self, target: str, add: float) -> str:
@@ -1568,17 +1592,17 @@ class StudyHelperPlugin(Star):
                 if cur != -1:
                     user["credits"] = round(max(0.0, cur + add), 2)
             await self._save_all()
-            return f"✅ 已授权 {target}，积分 {self._amount_text(user.get('credits'))}。"
+            return f"✅ 已授权 {target}，当前积分 {self._amount_text(user.get('credits'))}。"
 
     async def _admin_do_revoke(self, target: str) -> str:
         async with self._lock:
             data = await self._load_all()
             user = data["users"].get(target)
             if not isinstance(user, dict):
-                return f"❌ 没有用户 {target}"
+                return f"❌ 没有找到用户 {target}"
             user["authorized"] = False
             await self._save_all()
-            return f"✅ 已取消授权 {target}。"
+            return f"✅ 已取消 {target} 的使用授权。"
 
     async def _admin_do_credit(self, op: str, target: str, amount: float) -> str:
         async with self._lock:
@@ -1591,7 +1615,7 @@ class StudyHelperPlugin(Star):
                     user["credits"] = 0.0
                     data["users"][target] = user
                 else:
-                    return f"❌ 没有用户 {target}，请先发「学习授权 {target}」"
+                    return f"❌ 没有找到用户 {target}，请先用「学习授权 {target}」授权"
             cur = self._credits(user)
             if op == "set":
                 new = round(amount, 2)
@@ -1601,13 +1625,13 @@ class StudyHelperPlugin(Star):
                 new = -1 if cur == -1 else round(max(0.0, cur - amount), 2)
             user["credits"] = new
             await self._save_all()
-            return f"✅ {target} 积分：{self._amount_text(new)}"
+            return f"✅ 用户 {target} 当前积分：{self._amount_text(new)}"
 
     @filter.regex(r"^学习管理$")
     async def cmd_admin_menu(self, event: AstrMessageEvent):
         uid = self._remember_event(event)
         if not self._is_admin(uid):
-            yield event.plain_result("⛔ 仅管理员可用")
+            yield event.plain_result("⛔ 仅管理员可用。")
             return
         self._set_state(uid, menu="admin")
         yield event.plain_result(await self._admin_menu_text())
@@ -1616,7 +1640,7 @@ class StudyHelperPlugin(Star):
     async def cmd_admin_users(self, event: AstrMessageEvent):
         uid = self._remember_event(event)
         if not self._is_admin(uid):
-            yield event.plain_result("⛔ 仅管理员可用")
+            yield event.plain_result("⛔ 仅管理员可用。")
             return
         yield event.plain_result(await self._admin_users_text())
 
@@ -1631,20 +1655,20 @@ class StudyHelperPlugin(Star):
     async def cmd_admin_authorize(self, event: AstrMessageEvent):
         uid = self._remember_event(event)
         if not self._is_admin(uid):
-            yield event.plain_result("⛔ 仅管理员可用")
+            yield event.plain_result("⛔ 仅管理员可用。")
             return
         text = (event.message_str or "").strip()
         arg = text[len("学习授权"):].strip()
         target, amount_raw = self._parse_qq_amount(arg)
         if not target or not self._qq_re.fullmatch(target):
-            yield event.plain_result("❌ 格式：学习授权 QQ号 [积分]")
+            yield event.plain_result("❌ 格式：学习授权 QQ号 [初始积分]，例如：学习授权 123456789 10")
             return
         add = 0.0
         if amount_raw is not None:
             try:
                 add = float(amount_raw)
             except ValueError:
-                yield event.plain_result("❌ 初始积分须为数字")
+                yield event.plain_result("❌ 初始积分必须是数字")
                 return
         yield event.plain_result(await self._admin_do_authorize(target, add))
 
@@ -1652,7 +1676,7 @@ class StudyHelperPlugin(Star):
     async def cmd_admin_revoke(self, event: AstrMessageEvent):
         uid = self._remember_event(event)
         if not self._is_admin(uid):
-            yield event.plain_result("⛔ 仅管理员可用")
+            yield event.plain_result("⛔ 仅管理员可用。")
             return
         text = (event.message_str or "").strip()
         target = text[len("学习取消授权"):].strip().split()[0] if text[len("学习取消授权"):].strip() else ""
@@ -1664,7 +1688,7 @@ class StudyHelperPlugin(Star):
     async def _admin_credit_op(self, event: AstrMessageEvent, op: str):
         uid = self._remember_event(event)
         if not self._is_admin(uid):
-            yield event.plain_result("⛔ 仅管理员可用")
+            yield event.plain_result("⛔ 仅管理员可用。")
             return
         text = (event.message_str or "").strip()
         cmd = {"add": "学习加分", "sub": "学习扣分", "set": "学习设分"}[op]
@@ -1676,13 +1700,13 @@ class StudyHelperPlugin(Star):
         try:
             amount = float(amount_raw)
         except ValueError:
-            yield event.plain_result("❌ 数量须为数字")
+            yield event.plain_result("❌ 数量必须是数字")
             return
         if op in ("add", "sub") and amount <= 0:
-            yield event.plain_result("❌ 数量须大于 0")
+            yield event.plain_result("❌ 数量必须大于 0")
             return
         if op == "set" and amount != -1 and amount < 0:
-            yield event.plain_result("❌ 设分仅支持 0 以上或 -1（不限）")
+            yield event.plain_result("❌ 设置积分只能填 0 或正数，-1 表示无限")
             return
         yield event.plain_result(await self._admin_do_credit(op, target, amount))
 
