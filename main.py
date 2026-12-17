@@ -29,7 +29,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.6.4"
+PLUGIN_VERSION = "1.6.5"
 KV_KEY = "study_helper_data_v1"
 STATUS_PAGE_SIZE = 20
 
@@ -46,31 +46,22 @@ STATUS_TEXT = {
 QUERY_MENU_MODES = {
     "1": "",
     "2": "failed",
-    "3": "running",
-    "4": "done",
-    "5": "pending",
-    "6": "checking",
-    "7": "sleeping",
-    "8": "stopped",
+    "3": "done",
+    "4": "pending",
+    "5": "sleeping",
 }
 QUERY_FILTER_LABELS = {
     "failed": "失败",
-    "running": "进行中",
     "done": "已完成",
     "pending": "待开始",
-    "checking": "校验中",
     "sleeping": "休眠",
-    "stopped": "已停止",
 }
 QUERY_CMD_MODES = {
     "全部": "", "总览": "",
     "失败": "failed", "失败账号": "failed", "查失败": "failed",
-    "进行中": "running", "进行": "running", "学习中": "running",
     "已完成": "done", "完成": "done",
     "待开始": "pending", "未开始": "pending", "等待中": "pending",
-    "校验中": "checking", "校验": "checking",
     "休眠": "sleeping", "休眠中": "sleeping",
-    "已停止": "stopped", "停止": "stopped",
 }
 ACCOUNT_RE = re.compile(r"^[0-9A-Za-z_.@\-]{3,60}$")
 ACCOUNT_FORMAT_TIP = (
@@ -764,10 +755,10 @@ class StudyHelperPlugin(Star):
             "📊 查询学习情况",
             f"1️⃣ 学习情况总览（{scope}）",
             "2️⃣ 只看失败账号",
-            "3️⃣ 只看进行中    4️⃣ 只看已完成",
-            "5️⃣ 只看待开始    6️⃣ 只看校验中",
-            "7️⃣ 只看休眠      8️⃣ 只看已停止",
-            "9️⃣ 查询指定账号",
+            "3️⃣ 只看已完成",
+            "4️⃣ 只看待开始",
+            "5️⃣ 只看休眠",
+            "6️⃣ 查询指定账号",
             "0️⃣ 返回主菜单",
         ])
 
@@ -1252,7 +1243,7 @@ class StudyHelperPlugin(Star):
                 query_account = account
 
             elif step == "query_menu":
-                if text == "9":
+                if text == "6":
                     self._set_state(uid, menu="main", step="query_account")
                     yield event.plain_result("🔎 请输入要查询的账号（例如 13800001111），输入 0 取消")
                     return
@@ -1260,7 +1251,7 @@ class StudyHelperPlugin(Star):
                     overview_page = 1
                     overview_mode = QUERY_MENU_MODES[text]
                 else:
-                    yield event.plain_result("❌ 没有这个选项，请回复 0-9")
+                    yield event.plain_result("❌ 没有这个选项，请回复 0-6")
                     return
 
             elif step == "status_page":
