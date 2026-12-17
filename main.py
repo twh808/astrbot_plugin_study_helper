@@ -29,7 +29,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.6.2"
+PLUGIN_VERSION = "1.6.1"
 KV_KEY = "study_helper_data_v1"
 STATUS_PAGE_SIZE = 20
 
@@ -600,19 +600,15 @@ class StudyHelperPlugin(Star):
             return f"{sec / 60:.1f} 分钟"
         return f"{int(round(sec))} 秒"
 
-    def _timeout_notice_text(self, menu: str | None = None) -> str:
-        if menu == "progress":
-            return (f"⏰ 学习进度查询超时（超过 {self._timeout_desc()}未操作），已自动退出。\n"
-                    "需要继续请重新发送「学习进度」查询。")
+    def _timeout_notice_text(self) -> str:
         return (f"⏰ 学习助手操作超时（超过 {self._timeout_desc()}未操作），已自动退出当前对话。\n"
-                "需要继续请重新发送「学习」打开主菜单（查询进度可发送「学习进度」；管理员发送「学习管理」打开管理面板）。")
+                "需要继续请重新发送「学习」打开主菜单（管理员发送「学习管理」打开管理面板）。")
 
-    async def _send_timeout_notice(self, umo: str, menu: str | None = None):
+    async def _send_timeout_notice(self, umo: str):
         if not umo:
             return
         try:
-            result = self.context.send_message(
-                umo, MessageChain().message(self._timeout_notice_text(menu)))
+            result = self.context.send_message(umo, MessageChain().message(self._timeout_notice_text()))
             if inspect.isawaitable(result):
                 await result
         except Exception as exc:  # noqa: BLE001
@@ -646,7 +642,7 @@ class StudyHelperPlugin(Star):
         if task is asyncio.current_task():
             self._timeout_tasks.pop(uid, None)
         if active and umo:
-            await self._send_timeout_notice(umo, st.get("menu"))
+            await self._send_timeout_notice(umo)
 
     def _get_state(self, uid: str, event: AstrMessageEvent | None = None) -> dict | None:
         if event is not None:
@@ -660,8 +656,7 @@ class StudyHelperPlugin(Star):
             self._clear_state(uid)
             if active and umo:
                 try:
-                    asyncio.get_running_loop().create_task(
-                        self._send_timeout_notice(umo, st.get("menu")))
+                    asyncio.get_running_loop().create_task(self._send_timeout_notice(umo))
                 except RuntimeError:
                     pass
             return None
@@ -698,7 +693,6 @@ class StudyHelperPlugin(Star):
             "4️⃣ 查询学习情况" + ("（全部账号）" if is_admin else "（我的账号）"),
             "5️⃣ 查询指定账号学习情况",
             "6️⃣ 查询积分余额",
-            "🔎 其他人查进度：发送「学习进度 账号」",
             "0️⃣ 退出",
         ])
 
@@ -713,27 +707,6 @@ class StudyHelperPlugin(Star):
         ])
 
     # ------------------------------------------------------------ 业务操作
-    def _render_account_detail(self, acc: dict, title: str = "📖 学习情况") -> str:
-        lines = [
-            f"{title} · {acc.get('username')}",
-            f"状态：{STATUS_TEXT.get(acc.get('status'), acc.get('status'))}",
-        ]
-        if acc.get("verdict"):
-            lines.append(f"结论：{acc.get('verdict')}")
-        if acc.get("progress"):
-            lines.append(f"进度：{acc.get('progress')}")
-        if acc.get("detail"):
-            lines.append(f"说明：{acc.get('detail')}")
-        if acc.get("jx_check"):
-            lines.append(f"江西：{acc.get('jx_check')}")
-        if acc.get("nat_check"):
-            lines.append(f"国家：{acc.get('nat_check')}")
-        if acc.get("projectId"):
-            lines.append(f"培训项目：{acc.get('projectId')}")
-        if acc.get("updated_at"):
-            lines.append(f"更新时间：{acc.get('updated_at')}")
-        return "\n".join(lines)
-
     async def _format_account_detail(self, uid: str, account: str,
                                      user: dict | None = None) -> str:
         uid = str(uid)
@@ -757,27 +730,25 @@ class StudyHelperPlugin(Star):
         acc = next((a for a in accounts if str(a.get("username")) == account), None)
         if not acc:
             return f"❌ 学习助手里没有账号 {account}（可能还没提交成功）"
-        return self._render_account_detail(acc)
-
-    async def _format_progress(self, accounts: list[str]) -> str:
-        """独立进度查询：不校验授权与账号归属，供其他人按账号查询学习进度。"""
-        accounts = [str(a or "").strip() for a in accounts if str(a or "").strip()]
-        if not accounts:
-            return "❌ 请提供要查询的账号"
-        try:
-            data = await asyncio.to_thread(self._client().state)
-        except StudyError as exc:
-            return f"❌ {exc}"
-        state_accounts = data.get("accounts") or []
-        by_name = {str(a.get("username") or "").strip(): a for a in state_accounts}
-        parts = []
-        for account in accounts:
-            acc = by_name.get(account)
-            if not acc:
-                parts.append(f"❌ 学习助手里没有账号 {account}（可能还没提交成功）")
-            else:
-                parts.append(self._render_account_detail(acc, "📖 学习进度"))
-        return "\n\n".join(parts)
+        lines = [
+            f"📖 学习情况 · {acc.get('username')}",
+            f"状态：{STATUS_TEXT.get(acc.get('status'), acc.get('status'))}",
+        ]
+        if acc.get("verdict"):
+            lines.append(f"结论：{acc.get('verdict')}")
+        if acc.get("progress"):
+            lines.append(f"进度：{acc.get('progress')}")
+        if acc.get("detail"):
+            lines.append(f"说明：{acc.get('detail')}")
+        if acc.get("jx_check"):
+            lines.append(f"江西：{acc.get('jx_check')}")
+        if acc.get("nat_check"):
+            lines.append(f"国家：{acc.get('nat_check')}")
+        if acc.get("projectId"):
+            lines.append(f"培训项目：{acc.get('projectId')}")
+        if acc.get("updated_at"):
+            lines.append(f"更新时间：{acc.get('updated_at')}")
+        return "\n".join(lines)
 
     async def _format_overview(self, uid: str, user: dict, page: int = 1):
         """分页的总览。返回 (文案, 当前页, 总页数)；普通用户只统计/显示自己提交的账号。"""
@@ -1141,22 +1112,6 @@ class StudyHelperPlugin(Star):
         if not st or not st.get("step"):
             return
         step = st.get("step")
-        # 独立进度查询：无需授权，任何人都可以按账号查询（可连续查询多个）
-        if step == "progress_query":
-            if text.lower() in ("0", "取消", "q", "退出", "返回"):
-                self._clear_state(uid)
-                yield event.plain_result("👋 已退出学习进度查询")
-                return
-            accounts = [a for a in re.split(r"\s+", text) if a]
-            if not accounts or any(not ACCOUNT_RE.fullmatch(a) for a in accounts):
-                yield event.plain_result(
-                    "❌ 账号格式不对，请发送要查询的账号（例如 13800001111），"
-                    "可一次发送多个用空格或换行分隔，输入 0 退出")
-                return
-            self._touch_state(uid, st)
-            result = await self._format_progress(accounts)
-            yield event.plain_result(result + "\n\n继续发送要查询的账号，发送 0 退出")
-            return
         # 查询类步骤：0 / 取消 / 返回 回到主菜单（不是直接退出整个菜单）
         if step in ("status_page", "query_account") and text.lower() in (
                 "0", "取消", "q", "返回", "退出", "返回主菜单"):
@@ -1525,26 +1480,6 @@ class StudyHelperPlugin(Star):
             self._set_state(uid, menu="main", step="status_page",
                             data={"page": page, "total_pages": total_pages})
         yield event.plain_result(result)
-
-    @filter.regex(r"^学习进度(?:\s+.*)?$")
-    async def cmd_progress(self, event: AstrMessageEvent):
-        """独立的学习进度查询入口：无需授权、不限制账号归属，方便其他人查询。"""
-        uid = self._remember_event(event)
-        text = (event.message_str or "").strip()
-        arg = text[len("学习进度"):].strip()
-        if not arg:
-            self._set_state(uid, menu="progress", step="progress_query")
-            yield event.plain_result(
-                "🔎 学习进度查询\n"
-                "请输入要查询的账号（例如 13800001111），可一次发送多个用空格或换行分隔，"
-                "也支持连续查询；输入 0 退出")
-            return
-        accounts = [a for a in re.split(r"\s+", arg) if a]
-        if not accounts or any(not ACCOUNT_RE.fullmatch(a) for a in accounts):
-            yield event.plain_result("❌ 账号格式不对，请发送：学习进度 账号（例如 学习进度 13800001111）")
-            return
-        self._clear_state(uid)
-        yield event.plain_result(await self._format_progress(accounts))
 
     @filter.regex(r"^学习积分$")
     async def cmd_credits(self, event: AstrMessageEvent):
