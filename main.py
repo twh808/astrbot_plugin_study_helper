@@ -969,7 +969,7 @@ class StudyHelperPlugin(Star):
         if any(r.get("ok") is False and r.get("state") != "sms_login" for r in checked):
             lines.append("❗ 密码不正确的账号请核对后发送「学习改密 账号 新密码」修改")
         if any(r.get("state") == "sms_login" for r in checked):
-            lines.append("❗ 连续失败3次的账号请用短信验证码登录后再试")
+            lines.append("❗ 连续失败 3 次的账号已安排次日 00:00 自动重试，也可先用短信验证码登录")
         return "\n".join(lines)
 
     async def _do_submit(self, uid: str, pairs: list[tuple[str, str]]) -> str:
