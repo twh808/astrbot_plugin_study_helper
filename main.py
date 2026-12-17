@@ -40,6 +40,7 @@ STATUS_TEXT = {
     "done": "已完成",
     "failed": "失败",
     "sleeping": "休眠中",
+    "sms_sleep": "需短信登录",
     "stopped": "已停止",
 }
 # 查询子菜单序号 → 状态筛选（空字符串表示总览）
@@ -854,6 +855,7 @@ class StudyHelperPlugin(Star):
                     "pending": sum(1 for a in accounts if a.get("status") == "pending"),
                     "checking": sum(1 for a in accounts if a.get("status") == "checking"),
                     "sleeping": sum(1 for a in accounts if a.get("status") == "sleeping"),
+                    "sms_sleep": sum(1 for a in accounts if a.get("status") == "sms_sleep"),
                     "stopped": sum(1 for a in accounts if a.get("status") == "stopped"),
                     "failed": sum(1 for a in accounts if a.get("status") == "failed"),
                 }
@@ -862,7 +864,9 @@ class StudyHelperPlugin(Star):
                 title,
                 f"共 {st.get('total', 0)} 个账号：已完成 {st.get('done', 0)} · 进行中 {st.get('running', 0)}"
                 f" · 待开始 {st.get('pending', 0)} · 校验中 {st.get('checking', 0)}"
-                f" · 休眠 {st.get('sleeping', 0)} · 已停止 {st.get('stopped', 0)} · 失败 {st.get('failed', 0)}",
+                f" · 休眠 {st.get('sleeping', 0)}"
+                + (f" · 需短信登录 {st.get('sms_sleep', 0)}" if st.get("sms_sleep") else "")
+                + f" · 已停止 {st.get('stopped', 0)} · 失败 {st.get('failed', 0)}",
             ]
         if not accounts:
             if mode:
