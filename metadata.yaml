@@ -1,6 +1,6 @@
 name: astrbot_plugin_study_helper
 display_name: 学习助手（全员培训）
-version: "1.6.5"
+version: "1.6.6"
 desc: 提交培训账号到学习助手：授权积分、提交即核密、查询、改密与管理面板。
 short_desc: 全员培训账号提交 · 授权积分
 author: twh808

@@ -966,8 +966,10 @@ class StudyHelperPlugin(Star):
                 lines.append(line_of(r))
         if skipped:
             lines.append(f"⏭️ 已在学习列表中跳过：{len(skipped)} 个（不扣积分）")
-        if any(r.get("ok") is False for r in checked):
+        if any(r.get("ok") is False and r.get("state") != "sms_login" for r in checked):
             lines.append("❗ 密码不正确的账号请核对后发送「学习改密 账号 新密码」修改")
+        if any(r.get("state") == "sms_login" for r in checked):
+            lines.append("❗ 连续失败3次的账号请用短信验证码登录后再试")
         return "\n".join(lines)
 
     async def _do_submit(self, uid: str, pairs: list[tuple[str, str]]) -> str:
