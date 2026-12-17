@@ -29,7 +29,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.6.0"
+PLUGIN_VERSION = "1.6.1"
 KV_KEY = "study_helper_data_v1"
 STATUS_PAGE_SIZE = 20
 
@@ -44,20 +44,20 @@ STATUS_TEXT = {
 }
 ACCOUNT_RE = re.compile(r"^[0-9A-Za-z_.@\-]{3,60}$")
 ACCOUNT_FORMAT_TIP = (
-    "自动识别常见格式：空格/Tab、----、|、#、:、：、,、; 等分隔，"
-    "也支持带序号、带「账号/密码」字样、引号括号、一行多个用 & 连接，"
-    "以及带表头的 Excel/CSV 两列粘贴"
+    "自动识别常见格式：空格/Tab、----、| 分隔，"
+    "也支持带序号、引号括号、一行多个用 & 连接，"
+    "以及带表头的 Excel 粘贴（Tab 或空格分隔）"
 )
 SUBMIT_ONE_PROMPT = (
-    "📝 请输入账号和密码（例如 13800001111 密码123，也支持 账号----密码 / 账号|密码 / 账号#密码 / 账号:密码 / 账号,密码 等），"
+    "📝 请输入账号和密码（例如 13800001111 密码123，也支持 账号----密码 / 账号|密码 / Tab 分隔），"
     "可直接粘贴 Excel 两列；输入 0 取消"
 )
 BATCH_INPUT_PROMPT = (
     "📋 请发送账号列表，每行一个（例如 13800001111 密码123），可一次发多行；"
-    "自动识别空格/Tab/逗号/分号/----/|/#/: 等分隔、带序号或表头的 Excel/CSV 粘贴，输入 0 取消"
+    "自动识别空格/Tab/----/| 分隔、带序号或表头的 Excel 粘贴，输入 0 取消"
 )
 CHANGE_PWD_PROMPT = (
-    "🔑 请输入「账号 新密码」（例如 13800001111 新密码456，也支持 账号----新密码 / 账号#新密码 / 账号:新密码 等），输入 0 取消"
+    "🔑 请输入「账号 新密码」（例如 13800001111 新密码456，也支持 账号----新密码 / 账号|新密码 / Tab 分隔），输入 0 取消"
 )
 
 
@@ -161,13 +161,8 @@ USER_HEADER_KEYS = {"账号", "帐号", "用户名", "登录名", "登录账号"
                     "手机号", "手机号码", "手机", "电话", "学号", "工号",
                     "username", "account", "user", "login", "phone", "mobile", "uid"}
 PWD_HEADER_KEYS = {"登录密码", "初始密码", "密码", "口令", "password", "passwd", "pwd", "pass"}
-_USER_LABEL_RE = re.compile(
-    r"(?i)(?:^|[\s,，;；|｜&＆])(?:账号|帐号|用户名|登录账号|登录名|手机号|手机号码|学号|工号|"
-    r"username|account|user|phone|mobile)(?=\s|[:：=＝]|$)\s*[:：=＝]?\s*")
-_PWD_LABEL_RE = re.compile(
-    r"(?i)(?:^|[\s,，;；|｜&＆])(?:登录密码|初始密码|密码|口令|password|passwd|pwd|pass)(?=\s|[:：=＝]|$)\s*[:：=＝]?\s*")
 _NUMBER_PREFIX_RE = re.compile(
-    r"^\s*(?:\(\d{1,3}\)|（\d{1,3}）|\[\d{1,3}\]|【\d{1,3}】|\d{1,3}\s*[\.、\)）:：]|[①-⑳]|[-*•·–—]\s+)\s*")
+    r"^\s*(?:\(\d{1,3}\)|（\d{1,3}）|\[\d{1,3}\]|【\d{1,3}】|\d{1,3}\s*[\.、\)）]|[①-⑳]|[-*•·–—]\s+)\s*")
 _WRAPPERS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"),
              ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ("<", ">"), ("《", "》"))
 
@@ -225,7 +220,7 @@ def _find_header(cells: list[str]):
 
 
 def _detect_table_delim(line: str) -> str:
-    for delim in ("\t", ",", "，", ";", "；", "|", "｜"):
+    for delim in ("\t", "|", "｜"):
         if delim in line:
             return delim
     return "space"
@@ -236,7 +231,7 @@ def _split_table_cells(line: str, delim: str | None = None) -> list[str]:
         return [c.strip() for c in line.split()]
     candidates = [delim] if delim else []
     if not delim:
-        candidates = [d for d in ("\t", ",", "，", ";", "；", "|", "｜") if d in line]
+        candidates = [d for d in ("\t", "|", "｜") if d in line]
     for d in candidates:
         try:
             row = next(csv.reader([line], delimiter=d))
@@ -253,33 +248,6 @@ def _is_ordinal(value: str) -> bool:
 
 def _valid_account(user: str) -> bool:
     return bool(ACCOUNT_RE.fullmatch(str(user or "")))
-
-
-def _parse_labeled_pair(line: str):
-    user_match = _USER_LABEL_RE.search(line)
-    pwd_match = _PWD_LABEL_RE.search(line)
-    # 只有带「账号」和「密码」两个字段名时按字段名解析，避免把密码本身里的
-    # pwd / 密码 等字样误当字段名
-    if user_match and pwd_match:
-        labels = [("user", user_match), ("pwd", pwd_match)]
-        labels.sort(key=lambda item: item[1].start())
-        values = {}
-        for i, (kind, match) in enumerate(labels):
-            end = labels[i + 1][1].start() if i + 1 < len(labels) else len(line)
-            value = line[match.end():end].strip(" \t,，;；|｜&＆")
-            values[kind] = _clean_cell(value)
-        user, pwd = values.get("user"), values.get("pwd")
-        if user and pwd and _valid_account(user):
-            return user, pwd
-        return None
-    # 只写了中文「密码：xxx」：把前面内容当账号（例如 13800001111 密码：密码123）
-    if pwd_match and not user_match and re.search(r"密码|口令", pwd_match.group(0)):
-        prefix = line[:pwd_match.start()].strip(" \t,，;；|｜&＆")
-        prefix = _clean_cell(prefix)
-        pwd = _clean_cell(line[pwd_match.end():].strip(" \t,，;；|｜&＆"))
-        if prefix and pwd and _valid_account(prefix):
-            return prefix, pwd
-    return None
 
 
 def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
@@ -312,13 +280,8 @@ def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
             if _valid_account(user) and pwd:
                 return user, pwd
 
-    # 2) 带字段名：账号：xxx 密码：yyy / 密码:yyy 账号:xxx
-    labeled = _parse_labeled_pair(line)
-    if labeled:
-        return labeled
-
-    # 3) 明确分隔符：---- / --- / | / # / = / : / 逗号 / 分号 / 制表符
-    for sep in ("----", "---", "|", "｜", "#", "＃"):
+    # 2) 明确分隔符：只支持 ---- 和 |（避免 # : , ; = 等出现在密码里时误判）
+    for sep in ("----", "|", "｜"):
         if sep not in line:
             continue
         parts = line.split(sep)
@@ -331,22 +294,12 @@ def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
         if _valid_account(user) and pwd:
             return user, pwd
 
-    for sep in (":", "：", "=", "＝"):
-        if sep not in line:
-            continue
-        left, right = line.split(sep, 1)
-        if not re.search(r"\s", left):
-            user, pwd = _clean_cell(left), _clean_cell(right)
-            if _valid_account(user) and pwd:
-                return user, pwd
-
-    for sep in ("\t", ",", "，", ";", "；"):
-        if sep not in line:
-            continue
+    # 3) 制表符分隔（Excel 两列 / 带表头粘贴）
+    if "\t" in line:
         try:
-            cells = [str(c).strip() for c in next(csv.reader([line], delimiter=sep))]
+            cells = [str(c).strip() for c in next(csv.reader([line], delimiter="\t"))]
         except Exception:  # noqa: BLE001
-            cells = [c.strip() for c in line.split(sep)]
+            cells = [c.strip() for c in line.split("\t")]
         if len(cells) >= 3 and _is_ordinal(cells[0]):
             user, pwd = _clean_cell(cells[1]), _clean_cell(cells[2])
             if _valid_account(user) and pwd:
@@ -356,7 +309,7 @@ def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
             if _valid_account(user) and pwd:
                 return user, pwd
 
-    # 4) 空白分隔：账号 密码（密码可含空格）
+    # 4) 空白分隔：账号 密码（密码可含空格及 # : , ; = 等任意字符）
     parts = line.split(None, 2)
     if len(parts) == 3 and _is_ordinal(parts[0]) and _valid_account(_clean_cell(parts[1])):
         return _clean_cell(parts[1]), _clean_cell(parts[2])
@@ -375,10 +328,10 @@ def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
 def parse_account_lines(text: str):
     """自动识别常见账号密码格式。返回 (pairs, invalid_lines)；重复账号只保留第一条。
 
-    支持：账号 密码（空格/Tab/全角空格）、账号----密码、账号|密码、账号#密码、
-          账号:密码、账号,密码、账号;密码、账号=密码；带序号/项目符号、
-          带「账号/密码」字段名、带引号或括号；一行多个用 & 分隔；
-          带表头的 Excel/CSV 粘贴（账号/密码列按表头自动定位，可含序号等多余列）。
+    支持：账号 密码（空格/Tab/全角空格）、账号----密码、账号|密码；
+          带序号/项目符号、带引号或括号；一行多个用 & 分隔；
+          带表头的 Excel 粘贴（Tab 或空格分隔，按表头定位账号/密码列，可含序号等多余列）。
+    # # : ： , ， ; ； = 等字符不作为分隔符，避免密码里包含这些字符时误判。
     """
     lines = str(text or "").replace("\ufeff", "").splitlines()
     header_map = None
@@ -1441,7 +1394,7 @@ class StudyHelperPlugin(Star):
                 return
             parsed, _invalid = parse_account_lines(arg)
             if not parsed:
-                yield event.plain_result("❌ 格式不对，请发送：学习提交 账号 密码（支持空格、----、|、#、:、逗号等分隔）")
+                yield event.plain_result("❌ 格式不对，请发送：学习提交 账号 密码（支持空格、Tab、----、| 分隔）")
                 return
             self._clear_state(uid)
             err = self._credit_check(user, len(parsed))
@@ -1471,7 +1424,7 @@ class StudyHelperPlugin(Star):
                 return
             pairs, invalid = parse_account_lines(arg)
             if not pairs:
-                yield event.plain_result("❌ 没有识别到有效账号，请每行发送一个账号和密码（支持空格、Tab、逗号、----、|、#、: 等分隔）。")
+                yield event.plain_result("❌ 没有识别到有效账号，请每行发送一个账号和密码（支持空格、Tab、----、| 分隔）。")
                 return
             rate = self.cost_per_account
             estimate = round(rate * len(pairs), 2)
@@ -1504,7 +1457,7 @@ class StudyHelperPlugin(Star):
                 return
             parsed, _invalid = parse_account_lines(arg)
             if len(parsed) != 1:
-                yield event.plain_result("❌ 格式：学习改密 账号 新密码（支持空格、----、|、#、:、逗号等分隔）")
+                yield event.plain_result("❌ 格式：学习改密 账号 新密码（支持空格、Tab、----、| 分隔）")
                 return
             self._clear_state(uid)
         yield event.plain_result(await self._do_change_password(uid, parsed[0][0], parsed[0][1]))
