@@ -5,7 +5,7 @@
 把培训学习账号提交到「全员培训 · 学习助手」网页版（Docker），并带授权与积分计费：
   · 提交账号（单个 / 批量，每行一个「账号 密码」）
   · 修改指定账号密码
-  · 查询学习情况（分页总览：管理员可查全部账号，普通用户仅自己提交的账号）
+  · 查询学习情况（子菜单：总览 / 只看失败账号；管理员可查全部，普通用户仅自己提交的账号）
   · 查询指定账号学习情况（管理员可查任意账号，普通用户仅自己提交的账号）
   · 查询积分余额
   · 管理员：授权 / 取消授权 / 加分 / 扣分 / 设分 / 用户列表
@@ -29,7 +29,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.6.2"
+PLUGIN_VERSION = "1.6.3"
 KV_KEY = "study_helper_data_v1"
 STATUS_PAGE_SIZE = 20
 
@@ -727,6 +727,16 @@ class StudyHelperPlugin(Star):
             "0️⃣ 退出",
         ])
 
+    def _query_menu_text(self, uid: str = "") -> str:
+        is_admin = self._is_admin(uid) if uid else False
+        scope = "全部账号" if is_admin else "我的账号"
+        return "\n".join([
+            "📊 查询学习情况",
+            f"1️⃣ 学习情况总览（{scope}）",
+            "2️⃣ 只看失败账号",
+            "0️⃣ 返回主菜单",
+        ])
+
     def _credits_text(self, user: dict) -> str:
         balance = self._credits(user)
         return "\n".join([
@@ -781,7 +791,8 @@ class StudyHelperPlugin(Star):
             lines.append(f"更新时间：{acc.get('updated_at')}")
         return "\n".join(lines)
 
-    async def _format_overview(self, uid: str, user: dict, page: int = 1):
+    async def _format_overview(self, uid: str, user: dict, page: int = 1,
+                               failed_only: bool = False):
         """分页的总览。返回 (文案, 当前页, 总页数)；普通用户只统计/显示自己提交的账号。"""
         uid = str(uid)
         is_admin = self._is_admin(uid)
@@ -794,29 +805,38 @@ class StudyHelperPlugin(Star):
         if not is_admin:
             accounts = [a for a in accounts
                         if str(a.get("username") or "").strip() in owned]
-        if is_admin:
-            st = data.get("stats") or {}
-            title = "📊 全部账号学习情况总览（管理员）"
+        if failed_only:
+            accounts = [a for a in accounts if a.get("status") == "failed"]
+            st = {"total": len(accounts), "failed": len(accounts)}
+            title = "📊 失败账号列表（管理员）" if is_admin else "📊 我的失败账号列表"
+            lines = [title, f"共 {len(accounts)} 个失败账号"]
         else:
-            st = {
-                "total": len(accounts),
-                "done": sum(1 for a in accounts if a.get("status") == "done"),
-                "running": sum(1 for a in accounts if a.get("status") == "running"),
-                "pending": sum(1 for a in accounts if a.get("status") == "pending"),
-                "checking": sum(1 for a in accounts if a.get("status") == "checking"),
-                "sleeping": sum(1 for a in accounts if a.get("status") == "sleeping"),
-                "stopped": sum(1 for a in accounts if a.get("status") == "stopped"),
-                "failed": sum(1 for a in accounts if a.get("status") == "failed"),
-            }
-            title = "📊 我的学习情况总览（仅显示你提交的账号）"
-        lines = [
-            title,
-            f"共 {st.get('total', 0)} 个账号：已完成 {st.get('done', 0)} · 进行中 {st.get('running', 0)}"
-            f" · 待开始 {st.get('pending', 0)} · 校验中 {st.get('checking', 0)}"
-            f" · 休眠 {st.get('sleeping', 0)} · 已停止 {st.get('stopped', 0)} · 失败 {st.get('failed', 0)}",
-        ]
+            if is_admin:
+                st = data.get("stats") or {}
+                title = "📊 全部账号学习情况总览（管理员）"
+            else:
+                st = {
+                    "total": len(accounts),
+                    "done": sum(1 for a in accounts if a.get("status") == "done"),
+                    "running": sum(1 for a in accounts if a.get("status") == "running"),
+                    "pending": sum(1 for a in accounts if a.get("status") == "pending"),
+                    "checking": sum(1 for a in accounts if a.get("status") == "checking"),
+                    "sleeping": sum(1 for a in accounts if a.get("status") == "sleeping"),
+                    "stopped": sum(1 for a in accounts if a.get("status") == "stopped"),
+                    "failed": sum(1 for a in accounts if a.get("status") == "failed"),
+                }
+                title = "📊 我的学习情况总览（仅显示你提交的账号）"
+            lines = [
+                title,
+                f"共 {st.get('total', 0)} 个账号：已完成 {st.get('done', 0)} · 进行中 {st.get('running', 0)}"
+                f" · 待开始 {st.get('pending', 0)} · 校验中 {st.get('checking', 0)}"
+                f" · 休眠 {st.get('sleeping', 0)} · 已停止 {st.get('stopped', 0)} · 失败 {st.get('failed', 0)}",
+            ]
         if not accounts:
-            lines.append("（还没有账号）" if is_admin else "（你还没有提交过账号）")
+            if failed_only:
+                lines.append("（暂无失败账号）" if is_admin else "（你没有失败的账号）")
+            else:
+                lines.append("（还没有账号）" if is_admin else "（你还没有提交过账号）")
             return "\n".join(lines), 1, 1
         total_accounts = len(accounts)
         total_pages = max(1, (total_accounts + STATUS_PAGE_SIZE - 1) // STATUS_PAGE_SIZE)
@@ -830,7 +850,10 @@ class StudyHelperPlugin(Star):
         lines.append("")
         for i, acc in enumerate(accounts[start:end], start + 1):
             stat = STATUS_TEXT.get(acc.get("status"), acc.get("status"))
-            prog = str(acc.get("progress") or "")
+            if failed_only:
+                prog = str(acc.get("verdict") or acc.get("progress") or acc.get("detail") or "")
+            else:
+                prog = str(acc.get("progress") or "")
             if len(prog) > 26:
                 prog = prog[:26] + "…"
             lines.append(f"{i}. {acc.get('username')} · {stat}" + (f" · {prog}" if prog else ""))
@@ -1044,14 +1067,8 @@ class StudyHelperPlugin(Star):
                 self._set_state(uid, menu="main", step="change_pwd")
                 yield event.plain_result(CHANGE_PWD_PROMPT)
             elif text == "4":
-                result, page, total_pages = await self._format_overview(uid, user, 1)
-                if total_pages > 1:
-                    self._set_state(uid, menu="main", step="status_page",
-                                    data={"page": page, "total_pages": total_pages})
-                else:
-                    st["step"] = None
-                    self._touch_state(uid, st)
-                yield event.plain_result(result)
+                self._set_state(uid, menu="main", step="query_menu")
+                yield event.plain_result(self._query_menu_text(uid))
             elif text == "5":
                 self._set_state(uid, menu="main", step="query_account")
                 yield event.plain_result("🔎 请输入要查询的账号（例如 13800001111），输入 0 取消")
@@ -1144,7 +1161,7 @@ class StudyHelperPlugin(Star):
             return
         step = st.get("step")
         # 查询类步骤：0 / 取消 / 返回 回到主菜单（不是直接退出整个菜单）
-        if step in ("status_page", "query_account") and text.lower() in (
+        if step in ("status_page", "query_account", "query_menu") and text.lower() in (
                 "0", "取消", "q", "返回", "退出", "返回主菜单"):
             async with self._lock:
                 user = await self._user(uid)
@@ -1171,6 +1188,7 @@ class StudyHelperPlugin(Star):
         change_pwd = None
         admin_action = None
         overview_page = None
+        overview_failed = False
         query_account = None
         async with self._lock:
             user = await self._user(uid)
@@ -1188,10 +1206,19 @@ class StudyHelperPlugin(Star):
                 self._touch_state(uid, st)
                 query_account = account
 
+            elif step == "query_menu":
+                if text in ("1", "2"):
+                    overview_page = 1
+                    overview_failed = text == "2"
+                else:
+                    yield event.plain_result("❌ 没有这个选项，请回复 0-2")
+                    return
+
             elif step == "status_page":
                 low = text.strip().lower()
                 data_state = st.get("data") or {}
                 cur_page = int(data_state.get("page") or 1)
+                overview_failed = data_state.get("mode") == "failed"
                 if low in ("下一页", "下页", "n", "next", "下一頁"):
                     overview_page = cur_page + 1
                 elif low in ("上一页", "上页", "p", "prev", "上一頁"):
@@ -1374,10 +1401,12 @@ class StudyHelperPlugin(Star):
                     self._clear_state(uid)
                     yield event.plain_result(self._deny_msg(uid))
                     return
-            text_page, page, total_pages = await self._format_overview(uid, user, overview_page)
+            text_page, page, total_pages = await self._format_overview(
+                uid, user, overview_page, failed_only=overview_failed)
             if total_pages > 1:
                 self._set_state(uid, menu="main", step="status_page",
-                                data={"page": page, "total_pages": total_pages})
+                                data={"page": page, "total_pages": total_pages,
+                                      "mode": "failed" if overview_failed else ""})
             else:
                 cur = self._get_state(uid)
                 if cur:
@@ -1503,13 +1532,15 @@ class StudyHelperPlugin(Star):
             if not self._allowed(uid, user):
                 yield event.plain_result(self._deny_msg(uid))
                 return
-        if arg:
+        if arg and arg not in ("失败", "失败账号", "查失败"):
             yield event.plain_result(await self._format_account_detail(uid, arg, user))
             return
-        result, page, total_pages = await self._format_overview(uid, user, 1)
+        failed_only = bool(arg)
+        result, page, total_pages = await self._format_overview(uid, user, 1, failed_only=failed_only)
         if total_pages > 1:
             self._set_state(uid, menu="main", step="status_page",
-                            data={"page": page, "total_pages": total_pages})
+                            data={"page": page, "total_pages": total_pages,
+                                  "mode": "failed" if failed_only else ""})
         yield event.plain_result(result)
 
     @filter.regex(r"^学习积分$")
