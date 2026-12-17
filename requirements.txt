@@ -1,2 +1,2 @@
-# 本插件只依赖 requests（AstrBot 环境通常已自带）
+# 本插件只依赖 requests（AstrBot 通常已自带）
 requests>=2.25.0

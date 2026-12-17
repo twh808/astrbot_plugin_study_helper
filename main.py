@@ -62,10 +62,8 @@ CHANGE_PWD_PROMPT = (
     "13800001111密码新密码456 / Tab 分隔），输入 0 取消"
 )
 
-
 class StudyError(Exception):
     """调用学习助手接口失败（消息直接给用户看）。"""
-
 
 class StudyClient:
     """学习助手网页版 HTTP 客户端：cookie 会话，遇到 401 自动登录重试一次。"""
@@ -151,13 +149,11 @@ class StudyClient:
             raise StudyError(data.get("message") or f"修改密码失败（HTTP {resp.status_code}）")
         return data
 
-
 def _to_float(value, default: float = 0.0) -> float:
     try:
         return float(value)
     except (TypeError, ValueError):
         return default
-
 
 USER_HEADER_KEYS = {"账号", "帐号", "用户名", "登录名", "登录账号", "用户账号",
                     "手机号", "手机号码", "手机", "电话", "学号", "工号",
@@ -175,7 +171,6 @@ _PWD_MARK_RE = re.compile(
 _WRAPPERS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"),
              ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ("<", ">"), ("《", "》"))
 
-
 def _clean_cell(value) -> str:
     text = str(value or "").replace("\ufeff", "").strip()
     changed = True
@@ -189,7 +184,6 @@ def _clean_cell(value) -> str:
                     changed = True
                     break
     return text.strip()
-
 
 def _norm_header(cell: str) -> str:
     text = _clean_cell(cell).lower()
@@ -227,13 +221,11 @@ def _find_header(cells: list[str]):
         return user_idx, pwd_idx
     return None
 
-
 def _detect_table_delim(line: str) -> str:
     for delim in ("\t", "|", "｜"):
         if delim in line:
             return delim
     return "space"
-
 
 def _split_table_cells(line: str, delim: str | None = None) -> list[str]:
     if delim == "space":
@@ -249,15 +241,12 @@ def _split_table_cells(line: str, delim: str | None = None) -> list[str]:
             continue
     return [c.strip() for c in line.split()]
 
-
 def _is_ordinal(value: str) -> bool:
     text = _clean_cell(value)
     return text.isdigit() and 1 <= int(text) <= 99999 and len(text) <= 5
 
-
 def _valid_account(user: str) -> bool:
     return bool(ACCOUNT_RE.fullmatch(str(user or "")))
-
 
 def _match_pwd_marker(text: str):
     """解析「账号密码Abc123」或「账号 密码 Abc123」形式，返回 (账号, 密码) 或 None。"""
@@ -269,7 +258,6 @@ def _match_pwd_marker(text: str):
     if _valid_account(user) and pwd:
         return user, pwd
     return None
-
 
 def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
     """解析单独一行（或一行里的一个分段），返回 (账号, 密码) 或 None。"""
@@ -359,7 +347,6 @@ def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
             return user, pwd
     return None
 
-
 def parse_account_lines(text: str):
     """自动识别常见账号密码格式。返回 (pairs, invalid_lines)；重复账号只保留第一条。
 
@@ -426,7 +413,6 @@ def parse_account_lines(text: str):
             seen.add(user)
             pairs.append((user, pwd))
     return pairs, invalid
-
 
 class StudyHelperPlugin(Star):
     def __init__(self, context: Context, config: dict = None):

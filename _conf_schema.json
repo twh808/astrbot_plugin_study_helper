@@ -3,43 +3,43 @@
         "description": "学习助手服务地址",
         "type": "string",
         "default": "http://192.168.5.1:8000",
-        "hint": "Docker 部署的学习助手网页地址，不要以 / 结尾，例如 http://192.168.5.1:8000"
+        "hint": "学习助手网页地址，不要以 / 结尾"
     },
     "study_admin_user": {
         "description": "学习助手管理账号",
         "type": "string",
         "default": "admin",
-        "hint": "第一次打开学习助手网页时设置的管理员账号"
+        "hint": "学习助手网页的管理员账号"
     },
     "study_admin_password": {
         "description": "学习助手管理密码",
         "type": "string",
         "default": "",
-        "hint": "学习助手网页的管理员密码（忘记可在容器里执行 python reset_admin.py 重置）"
+        "hint": "学习助手网页的管理员密码（忘记可执行 python reset_admin.py 重置）"
     },
     "cost_per_account": {
         "description": "每提交一个账号扣除的积分",
         "type": "float",
         "default": 1.5,
-        "hint": "按服务器实际受理的账号数（新增 + 重新排队）扣费；重复提交被跳过的不扣"
+        "hint": "按实际受理数量（新增 + 重新排队）扣费，重复跳过不扣"
     },
     "verify_password": {
-        "description": "提交账号后自动核对账号密码并在聊天窗口提醒",
+        "description": "提交后核对账号密码并提醒",
         "type": "bool",
         "default": true,
-        "hint": "开启后，提交账号时会马上登录核对一次密码是否正确并返回提醒（需要学习助手镜像为最新版）；关闭则只提交不核对"
+        "hint": "需学习助手为最新版镜像；关闭则只提交不核对"
     },
     "default_credits": {
         "description": "新用户默认积分",
         "type": "float",
         "default": 0,
-        "hint": "用户第一次使用时获得的初始积分"
+        "hint": "新用户首次使用时的初始积分"
     },
     "default_authorized": {
         "description": "新用户是否默认已授权",
         "type": "bool",
         "default": false,
-        "hint": "关闭时新用户需要管理员发送「学习授权 QQ号 [积分]」才能使用"
+        "hint": "关闭时需管理员发送「学习授权 QQ号 [积分]」"
     },
     "admin_qq": {
         "description": "管理员 QQ 号列表",
@@ -48,18 +48,18 @@
             "type": "string"
         },
         "default": [],
-        "hint": "填写多个 QQ 号，例如 [\"123456\", \"789012\"]；管理员可使用授权、加分、扣分、设分、用户列表等命令"
+        "hint": "可填多个 QQ 号，如 [\"123456\", \"789012\"]"
     },
     "menu_timeout": {
         "description": "菜单交互超时时间（秒）",
         "type": "int",
         "default": 300,
-        "hint": "回复数字进入菜单后，多久无操作自动退出当前对话并发送提醒（最小 30 秒）"
+        "hint": "无操作多久自动退出并提醒（最小 30 秒）"
     },
     "request_timeout": {
         "description": "请求学习助手的超时时间（秒）",
         "type": "int",
         "default": 20,
-        "hint": "连接学习助手服务的 HTTP 超时"
+        "hint": "请求学习助手的 HTTP 超时"
     }
 }
