@@ -18,6 +18,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import inspect
 import re
 import time
 
@@ -27,7 +29,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.5.0"
+PLUGIN_VERSION = "1.6.0"
 KV_KEY = "study_helper_data_v1"
 STATUS_PAGE_SIZE = 20
 
@@ -41,6 +43,22 @@ STATUS_TEXT = {
     "stopped": "已停止",
 }
 ACCOUNT_RE = re.compile(r"^[0-9A-Za-z_.@\-]{3,60}$")
+ACCOUNT_FORMAT_TIP = (
+    "自动识别常见格式：空格/Tab、----、|、#、:、：、,、; 等分隔，"
+    "也支持带序号、带「账号/密码」字样、引号括号、一行多个用 & 连接，"
+    "以及带表头的 Excel/CSV 两列粘贴"
+)
+SUBMIT_ONE_PROMPT = (
+    "📝 请输入账号和密码（例如 13800001111 密码123，也支持 账号----密码 / 账号|密码 / 账号#密码 / 账号:密码 / 账号,密码 等），"
+    "可直接粘贴 Excel 两列；输入 0 取消"
+)
+BATCH_INPUT_PROMPT = (
+    "📋 请发送账号列表，每行一个（例如 13800001111 密码123），可一次发多行；"
+    "自动识别空格/Tab/逗号/分号/----/|/#/: 等分隔、带序号或表头的 Excel/CSV 粘贴，输入 0 取消"
+)
+CHANGE_PWD_PROMPT = (
+    "🔑 请输入「账号 新密码」（例如 13800001111 新密码456，也支持 账号----新密码 / 账号#新密码 / 账号:新密码 等），输入 0 取消"
+)
 
 
 class StudyError(Exception):
@@ -139,35 +157,285 @@ def _to_float(value, default: float = 0.0) -> float:
         return default
 
 
+USER_HEADER_KEYS = {"账号", "帐号", "用户名", "登录名", "登录账号", "用户账号",
+                    "手机号", "手机号码", "手机", "电话", "学号", "工号",
+                    "username", "account", "user", "login", "phone", "mobile", "uid"}
+PWD_HEADER_KEYS = {"登录密码", "初始密码", "密码", "口令", "password", "passwd", "pwd", "pass"}
+_USER_LABEL_RE = re.compile(
+    r"(?i)(?:^|[\s,，;；|｜&＆])(?:账号|帐号|用户名|登录账号|登录名|手机号|手机号码|学号|工号|"
+    r"username|account|user|phone|mobile)(?=\s|[:：=＝]|$)\s*[:：=＝]?\s*")
+_PWD_LABEL_RE = re.compile(
+    r"(?i)(?:^|[\s,，;；|｜&＆])(?:登录密码|初始密码|密码|口令|password|passwd|pwd|pass)(?=\s|[:：=＝]|$)\s*[:：=＝]?\s*")
+_NUMBER_PREFIX_RE = re.compile(
+    r"^\s*(?:\(\d{1,3}\)|（\d{1,3}）|\[\d{1,3}\]|【\d{1,3}】|\d{1,3}\s*[\.、\)）:：]|[①-⑳]|[-*•·–—]\s+)\s*")
+_WRAPPERS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"),
+             ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ("<", ">"), ("《", "》"))
+
+
+def _clean_cell(value) -> str:
+    text = str(value or "").replace("\ufeff", "").strip()
+    changed = True
+    while changed and len(text) >= 2:
+        changed = False
+        for left, right in _WRAPPERS:
+            if text.startswith(left) and text.endswith(right):
+                inner = text[len(left):-len(right)].strip()
+                if inner:
+                    text = inner
+                    changed = True
+                    break
+    return text.strip()
+
+
+def _norm_header(cell: str) -> str:
+    text = _clean_cell(cell).lower()
+    text = re.sub(r"[\s\u3000]+", "", text)
+    text = re.sub(r"[\(（\[【][^\)）\]】]*[\)）\]】]", "", text)
+    return text.strip(":：*=：")
+
+def _header_kind(cell: str) -> str | None:
+    low = _norm_header(cell)
+    if low in PWD_HEADER_KEYS:
+        return "pwd"
+    if low in USER_HEADER_KEYS:
+        return "user"
+    return None
+
+def _find_header(cells: list[str]):
+    user_idx = pwd_idx = None
+    for i, cell in enumerate(cells):
+        kind = _header_kind(cell)
+        if kind == "pwd" and pwd_idx is None:
+            pwd_idx = i
+        elif kind == "user" and user_idx is None:
+            user_idx = i
+    if user_idx is not None and pwd_idx is not None and user_idx != pwd_idx:
+        # 同一行里账号列和密码列之间夹着具体内容（如「账号 138... 密码 123」）时不是表头
+        lo, hi = sorted((user_idx, pwd_idx))
+        for j, cell in enumerate(cells):
+            if _header_kind(cell) is not None:
+                continue
+            if lo < j < hi:
+                return None
+            cleaned = _clean_cell(cell)
+            if _valid_account(cleaned) and any(ch.isdigit() for ch in cleaned):
+                return None
+        return user_idx, pwd_idx
+    return None
+
+
+def _detect_table_delim(line: str) -> str:
+    for delim in ("\t", ",", "，", ";", "；", "|", "｜"):
+        if delim in line:
+            return delim
+    return "space"
+
+
+def _split_table_cells(line: str, delim: str | None = None) -> list[str]:
+    if delim == "space":
+        return [c.strip() for c in line.split()]
+    candidates = [delim] if delim else []
+    if not delim:
+        candidates = [d for d in ("\t", ",", "，", ";", "；", "|", "｜") if d in line]
+    for d in candidates:
+        try:
+            row = next(csv.reader([line], delimiter=d))
+            return [str(c).strip() for c in row]
+        except Exception:  # noqa: BLE001
+            continue
+    return [c.strip() for c in line.split()]
+
+
+def _is_ordinal(value: str) -> bool:
+    text = _clean_cell(value)
+    return text.isdigit() and 1 <= int(text) <= 99999 and len(text) <= 5
+
+
+def _valid_account(user: str) -> bool:
+    return bool(ACCOUNT_RE.fullmatch(str(user or "")))
+
+
+def _parse_labeled_pair(line: str):
+    user_match = _USER_LABEL_RE.search(line)
+    pwd_match = _PWD_LABEL_RE.search(line)
+    # 只有带「账号」和「密码」两个字段名时按字段名解析，避免把密码本身里的
+    # pwd / 密码 等字样误当字段名
+    if user_match and pwd_match:
+        labels = [("user", user_match), ("pwd", pwd_match)]
+        labels.sort(key=lambda item: item[1].start())
+        values = {}
+        for i, (kind, match) in enumerate(labels):
+            end = labels[i + 1][1].start() if i + 1 < len(labels) else len(line)
+            value = line[match.end():end].strip(" \t,，;；|｜&＆")
+            values[kind] = _clean_cell(value)
+        user, pwd = values.get("user"), values.get("pwd")
+        if user and pwd and _valid_account(user):
+            return user, pwd
+        return None
+    # 只写了中文「密码：xxx」：把前面内容当账号（例如 13800001111 密码：密码123）
+    if pwd_match and not user_match and re.search(r"密码|口令", pwd_match.group(0)):
+        prefix = line[:pwd_match.start()].strip(" \t,，;；|｜&＆")
+        prefix = _clean_cell(prefix)
+        pwd = _clean_cell(line[pwd_match.end():].strip(" \t,，;；|｜&＆"))
+        if prefix and pwd and _valid_account(prefix):
+            return prefix, pwd
+    return None
+
+
+def _parse_single_pair(raw_line: str, header_map=None, table_delim=None):
+    """解析单独一行（或一行里的一个分段），返回 (账号, 密码) 或 None。"""
+    line = str(raw_line or "").replace("\ufeff", "").strip()
+    if not line:
+        return None
+    # 去掉开头的序号 / 项目符号：1. / 1、 / 1) / (1) / ① / -
+    stripped = _NUMBER_PREFIX_RE.sub("", line, count=1).strip()
+    if stripped:
+        line = stripped
+
+    # 1) 带表头的表格粘贴：按表头列位置取账号、密码
+    if header_map is not None:
+        user_idx, pwd_idx = header_map
+        cells = _split_table_cells(line, table_delim)
+        if table_delim == "space" and user_idx == 0 and pwd_idx == 1:
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                cells = [parts[0], parts[1]]
+        if max(user_idx, pwd_idx) < len(cells):
+            user = _clean_cell(cells[user_idx])
+            pwd = _clean_cell(cells[pwd_idx])
+            if _valid_account(user) and pwd:
+                return user, pwd
+        # 表格分隔失败时继续按普通格式尝试
+        if len(cells) > 2 and _is_ordinal(cells[0]):
+            user = _clean_cell(cells[1])
+            pwd = _clean_cell(cells[2])
+            if _valid_account(user) and pwd:
+                return user, pwd
+
+    # 2) 带字段名：账号：xxx 密码：yyy / 密码:yyy 账号:xxx
+    labeled = _parse_labeled_pair(line)
+    if labeled:
+        return labeled
+
+    # 3) 明确分隔符：---- / --- / | / # / = / : / 逗号 / 分号 / 制表符
+    for sep in ("----", "---", "|", "｜", "#", "＃"):
+        if sep not in line:
+            continue
+        parts = line.split(sep)
+        if len(parts) >= 3 and _is_ordinal(parts[0]):
+            user, pwd = _clean_cell(parts[1]), _clean_cell(parts[2])
+            if _valid_account(user) and pwd:
+                return user, pwd
+        left, right = line.split(sep, 1)
+        user, pwd = _clean_cell(left), _clean_cell(right)
+        if _valid_account(user) and pwd:
+            return user, pwd
+
+    for sep in (":", "：", "=", "＝"):
+        if sep not in line:
+            continue
+        left, right = line.split(sep, 1)
+        if not re.search(r"\s", left):
+            user, pwd = _clean_cell(left), _clean_cell(right)
+            if _valid_account(user) and pwd:
+                return user, pwd
+
+    for sep in ("\t", ",", "，", ";", "；"):
+        if sep not in line:
+            continue
+        try:
+            cells = [str(c).strip() for c in next(csv.reader([line], delimiter=sep))]
+        except Exception:  # noqa: BLE001
+            cells = [c.strip() for c in line.split(sep)]
+        if len(cells) >= 3 and _is_ordinal(cells[0]):
+            user, pwd = _clean_cell(cells[1]), _clean_cell(cells[2])
+            if _valid_account(user) and pwd:
+                return user, pwd
+        if len(cells) >= 2:
+            user, pwd = _clean_cell(cells[0]), _clean_cell(cells[1])
+            if _valid_account(user) and pwd:
+                return user, pwd
+
+    # 4) 空白分隔：账号 密码（密码可含空格）
+    parts = line.split(None, 2)
+    if len(parts) == 3 and _is_ordinal(parts[0]) and _valid_account(_clean_cell(parts[1])):
+        return _clean_cell(parts[1]), _clean_cell(parts[2])
+    if len(parts) == 3 and not _valid_account(_clean_cell(parts[0])) and _valid_account(_clean_cell(parts[1])):
+        # 粘贴了「姓名 账号 密码」或带中文前缀的列
+        if re.search(r"[\u4e00-\u9fff]", parts[0]):
+            return _clean_cell(parts[1]), _clean_cell(parts[2])
+    ws = line.split(None, 1)
+    if len(ws) == 2:
+        user, pwd = _clean_cell(ws[0]), _clean_cell(ws[1])
+        if _valid_account(user) and pwd:
+            return user, pwd
+    return None
+
+
 def parse_account_lines(text: str):
-    """每行一个「账号 密码」。返回 (pairs, invalid_lines)；重复账号只保留第一条。"""
+    """自动识别常见账号密码格式。返回 (pairs, invalid_lines)；重复账号只保留第一条。
+
+    支持：账号 密码（空格/Tab/全角空格）、账号----密码、账号|密码、账号#密码、
+          账号:密码、账号,密码、账号;密码、账号=密码；带序号/项目符号、
+          带「账号/密码」字段名、带引号或括号；一行多个用 & 分隔；
+          带表头的 Excel/CSV 粘贴（账号/密码列按表头自动定位，可含序号等多余列）。
+    """
+    lines = str(text or "").replace("\ufeff", "").splitlines()
+    header_map = None
+    table_delim = None
+    header_line_index = None
+    checked = 0
+    for idx, raw in enumerate(lines):
+        line = raw.strip()
+        if not line:
+            continue
+        checked += 1
+        delim = _detect_table_delim(line)
+        cells = _split_table_cells(line, delim)
+        found = _find_header(cells)
+        if found:
+            header_map = found
+            table_delim = delim
+            header_line_index = idx
+            break
+        if checked >= 5:
+            break
+
     pairs: list[tuple[str, str]] = []
     invalid: list[str] = []
     seen: set[str] = set()
-    for raw in str(text or "").splitlines():
+    for idx, raw in enumerate(lines):
+        if idx == header_line_index:
+            continue
         line = raw.replace("\ufeff", "").strip()
         if not line:
             continue
-        cells = None
-        for sep in ("----", "|"):
-            if sep in line:
-                cells = [c.strip() for c in line.split(sep, 1)]
-                break
-        if cells is None:
-            for sep in ("：", ":"):
-                if line.count(sep) == 1 and " " not in line.split(sep, 1)[0].strip():
-                    cells = [c.strip() for c in line.split(sep, 1)]
-                    break
-        if cells is None:
-            cells = [c.strip() for c in line.split(None, 1)]
-        if len(cells) < 2 or not cells[0] or not cells[1]:
+        parsed_items = None
+        if "&" in line or "＆" in line:
+            chunks = [c.strip() for c in re.split(r"[&＆]", line) if c.strip()]
+            if len(chunks) > 1:
+                got = []
+                ok = True
+                for chunk in chunks:
+                    item = _parse_single_pair(chunk, header_map, table_delim)
+                    if not item:
+                        ok = False
+                        break
+                    got.append(item)
+                if ok and got:
+                    parsed_items = got
+        if not parsed_items:
+            item = _parse_single_pair(line, header_map, table_delim)
+            if item:
+                parsed_items = [item]
+        if not parsed_items:
             invalid.append(raw.strip())
             continue
-        user, pwd = cells[0].strip(), cells[1].strip()
-        if user in seen:
-            continue
-        seen.add(user)
-        pairs.append((user, pwd))
+        for user, pwd in parsed_items:
+            if user in seen:
+                continue
+            seen.add(user)
+            pairs.append((user, pwd))
     return pairs, invalid
 
 
@@ -176,6 +444,8 @@ class StudyHelperPlugin(Star):
         super().__init__(context)
         self.config = config or {}
         self.states: dict[str, dict] = {}
+        self._timeout_tasks: dict[str, asyncio.Task] = {}
+        self._umo_map: dict[str, str] = {}
         self._lock = asyncio.Lock()
         self._submit_locks: dict[str, asyncio.Lock] = {}
         self._cache: dict | None = None
@@ -344,19 +614,118 @@ class StudyHelperPlugin(Star):
                 f"请联系管理员发送「学习管理」打开管理面板，选择 2️⃣ 授权用户。")
 
     # ---------------------------------------------------------------- 状态
-    def _get_state(self, uid: str) -> dict | None:
+    def _remember_event(self, event: AstrMessageEvent) -> str:
+        """记录用户 ID 与会话来源（用于超时后主动发消息提醒）。"""
+        uid = str(event.get_sender_id())
+        umo = getattr(event, "unified_msg_origin", "") or ""
+        if umo:
+            self._umo_map[uid] = umo
+            st = self.states.get(uid)
+            if st:
+                st["umo"] = umo
+        return uid
+
+    def _cancel_timeout(self, uid: str):
+        task = self._timeout_tasks.pop(uid, None)
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+
+    def _clear_state(self, uid: str):
+        self.states.pop(uid, None)
+        self._cancel_timeout(uid)
+
+    def _timeout_desc(self) -> str:
+        sec = float(self.menu_timeout)
+        if sec >= 60 and abs(sec - round(sec / 60) * 60) < 0.01:
+            return f"{int(round(sec / 60))} 分钟"
+        if sec >= 60:
+            return f"{sec / 60:.1f} 分钟"
+        return f"{int(round(sec))} 秒"
+
+    def _timeout_notice_text(self) -> str:
+        return (f"⏰ 学习助手操作超时（超过 {self._timeout_desc()}未操作），已自动退出当前对话。\n"
+                "需要继续请重新发送「学习」打开主菜单（管理员发送「学习管理」打开管理面板）。")
+
+    async def _send_timeout_notice(self, umo: str):
+        if not umo:
+            return
+        try:
+            result = self.context.send_message(umo, MessageChain().message(self._timeout_notice_text()))
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"发送学习助手超时提醒失败: {exc}")
+
+    def _schedule_timeout(self, uid: str, st: dict):
+        self._cancel_timeout(uid)
+        try:
+            delay = float(self.menu_timeout)
+        except (TypeError, ValueError):
+            delay = 300.0
+        if delay <= 0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._timeout_tasks[uid] = loop.create_task(self._timeout_after_delay(uid, st, delay))
+
+    async def _timeout_after_delay(self, uid: str, st: dict, delay: float):
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        if self.states.get(uid) is not st:
+            return
+        active = bool(st.get("menu") or st.get("step"))
+        umo = st.get("umo") or self._umo_map.get(uid) or ""
+        self.states.pop(uid, None)
+        task = self._timeout_tasks.get(uid)
+        if task is asyncio.current_task():
+            self._timeout_tasks.pop(uid, None)
+        if active and umo:
+            await self._send_timeout_notice(umo)
+
+    def _get_state(self, uid: str, event: AstrMessageEvent | None = None) -> dict | None:
+        if event is not None:
+            self._remember_event(event)
         st = self.states.get(uid)
         if not st:
             return None
         if time.time() - st.get("ts", 0) > self.menu_timeout:
-            self.states.pop(uid, None)
+            active = bool(st.get("menu") or st.get("step"))
+            umo = st.get("umo") or self._umo_map.get(uid) or ""
+            self._clear_state(uid)
+            if active and umo:
+                try:
+                    asyncio.get_running_loop().create_task(self._send_timeout_notice(umo))
+                except RuntimeError:
+                    pass
             return None
         return st
 
+    def _touch_state(self, uid: str, st: dict | None = None):
+        st = st or self.states.get(uid)
+        if not st:
+            return
+        st["ts"] = time.time()
+        umo = self._umo_map.get(uid)
+        if umo:
+            st["umo"] = umo
+        self._schedule_timeout(uid, st)
+
     def _set_state(self, uid: str, menu: str | None = None, step: str | None = None,
                    data: dict | None = None):
-        self.states[uid] = {"menu": menu, "step": step, "ts": time.time(),
-                             "data": data or {}}
+        old = self.states.get(uid) or {}
+        st = {"menu": menu, "step": step, "ts": time.time(), "data": data or {},
+              "umo": self._umo_map.get(uid) or old.get("umo") or ""}
+        self.states[uid] = st
+        self._schedule_timeout(uid, st)
 
     # ---------------------------------------------------------------- 文案
     def _menu_text(self, user: dict, uid: str = "") -> str:
@@ -646,7 +1015,7 @@ class StudyHelperPlugin(Star):
         async with self._lock:
             user = await self._user(uid)
             if not self._allowed(uid, user):
-                self.states.pop(uid, None)
+                self._clear_state(uid)
                 return None
             self._set_state(uid, menu="main")
             return self._menu_text(user, uid)
@@ -654,7 +1023,7 @@ class StudyHelperPlugin(Star):
     # ------------------------------------------------------------- 菜单入口
     @filter.command("学习")
     async def cmd_menu(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         async with self._lock:
             user = await self._user(uid)
             if not self._allowed(uid, user):
@@ -665,7 +1034,7 @@ class StudyHelperPlugin(Star):
 
     @filter.regex(r"^\d+$")
     async def on_menu_number(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         st = self._get_state(uid)
         if not st or st.get("menu") != "main" or st.get("step"):
             return
@@ -675,21 +1044,21 @@ class StudyHelperPlugin(Star):
         async with self._lock:
             user = await self._user(uid)
             if not self._allowed(uid, user):
-                self.states.pop(uid, None)
+                self._clear_state(uid)
                 yield event.plain_result(self._deny_msg(uid))
                 return
             if text == "0":
-                self.states.pop(uid, None)
+                self._clear_state(uid)
                 yield event.plain_result("👋 已退出学习助手菜单")
             elif text == "1":
                 self._set_state(uid, menu="main", step="submit_one")
-                yield event.plain_result("📝 请输入「账号 密码」（例如 13800001111 密码123），输入 0 取消")
+                yield event.plain_result(SUBMIT_ONE_PROMPT)
             elif text == "2":
                 self._set_state(uid, menu="main", step="batch_input")
-                yield event.plain_result("📋 请发送账号列表，每行一个「账号 密码」，可一次发多行，输入 0 取消")
+                yield event.plain_result(BATCH_INPUT_PROMPT)
             elif text == "3":
                 self._set_state(uid, menu="main", step="change_pwd")
-                yield event.plain_result("🔑 请输入「账号 新密码」（例如 13800001111 新密码456），输入 0 取消")
+                yield event.plain_result(CHANGE_PWD_PROMPT)
             elif text == "4":
                 result, page, total_pages = await self._format_overview(uid, user, 1)
                 if total_pages > 1:
@@ -697,37 +1066,37 @@ class StudyHelperPlugin(Star):
                                     data={"page": page, "total_pages": total_pages})
                 else:
                     st["step"] = None
-                    st["ts"] = time.time()
+                    self._touch_state(uid, st)
                 yield event.plain_result(result)
             elif text == "5":
                 self._set_state(uid, menu="main", step="query_account")
                 yield event.plain_result("🔎 请输入要查询的账号（例如 13800001111），输入 0 取消")
             elif text == "6":
                 st["step"] = None
-                st["ts"] = time.time()
+                self._touch_state(uid, st)
                 yield event.plain_result(self._credits_text(user))
             else:
                 yield event.plain_result("❌ 没有这个选项，请回复 0-6")
 
     @filter.regex(r"^\d+$")
     async def on_admin_number(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         st = self._get_state(uid)
         if not st or st.get("menu") != "admin" or st.get("step"):
             return
         setattr(event, "_study_menu_choice_processed", True)
         text = (event.message_str or "").strip()
         if not self._is_admin(uid):
-            self.states.pop(uid, None)
+            self._clear_state(uid)
             yield event.plain_result("⛔ 仅管理员可用。")
             return
         if text == "0":
-            self.states.pop(uid, None)
+            self._clear_state(uid)
             yield event.plain_result("👋 已退出管理面板")
             return
         if text == "1":
             st["step"] = None
-            st["ts"] = time.time()
+            self._touch_state(uid, st)
             yield event.plain_result(await self._admin_users_text())
             yield event.plain_result(await self._admin_menu_text())
             return
@@ -785,7 +1154,7 @@ class StudyHelperPlugin(Star):
             return
         if text.startswith("学习"):
             return  # 以「学习」开头的交给命令处理器
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         st = self._get_state(uid)
         if not st or not st.get("step"):
             return
@@ -796,7 +1165,7 @@ class StudyHelperPlugin(Star):
             async with self._lock:
                 user = await self._user(uid)
                 if not self._allowed(uid, user):
-                    self.states.pop(uid, None)
+                    self._clear_state(uid)
                     yield event.plain_result(self._deny_msg(uid))
                     return
                 self._set_state(uid, menu="main")
@@ -810,7 +1179,7 @@ class StudyHelperPlugin(Star):
                 yield event.plain_result("👋 已取消")
                 yield event.plain_result(await self._admin_menu_text())
             else:
-                self.states.pop(uid, None)
+                self._clear_state(uid)
                 yield event.plain_result("👋 已取消")
             return
 
@@ -822,7 +1191,7 @@ class StudyHelperPlugin(Star):
         async with self._lock:
             user = await self._user(uid)
             if not self._allowed(uid, user):
-                self.states.pop(uid, None)
+                self._clear_state(uid)
                 yield event.plain_result(self._deny_msg(uid))
                 return
 
@@ -832,7 +1201,7 @@ class StudyHelperPlugin(Star):
                     yield event.plain_result("❌ 账号格式不对，请发送要查询的账号（例如 13800001111），输入 0 取消")
                     return
                 st["step"] = None
-                st["ts"] = time.time()
+                self._touch_state(uid, st)
                 query_account = account
 
             elif step == "status_page":
@@ -846,7 +1215,7 @@ class StudyHelperPlugin(Star):
                 elif ACCOUNT_RE.fullmatch(text.strip()):
                     # 在分页列表里直接输入账号，也能查这个账号的完整情况
                     st["step"] = None
-                    st["ts"] = time.time()
+                    self._touch_state(uid, st)
                     query_account = text.strip()
                 else:
                     yield event.plain_result(
@@ -856,10 +1225,11 @@ class StudyHelperPlugin(Star):
             elif step == "submit_one":
                 pairs, _invalid = parse_account_lines(text)
                 if not pairs:
-                    yield event.plain_result("❌ 格式不对，请发送：账号 密码（例如 13800001111 密码123）")
+                    yield event.plain_result(
+                        "❌ 格式不对，请发送「账号 密码」（例如 13800001111 密码123）。\n" + ACCOUNT_FORMAT_TIP)
                     return
                 st["step"] = None
-                st["ts"] = time.time()
+                self._touch_state(uid, st)
                 err = self._credit_check(user, len(pairs))
                 if err:
                     yield event.plain_result(err)
@@ -869,7 +1239,8 @@ class StudyHelperPlugin(Star):
             elif step == "batch_input":
                 pairs, invalid = parse_account_lines(text)
                 if not pairs:
-                    yield event.plain_result("❌ 没有识别到有效账号。每行一个「账号 密码」，请重新发送，或发送 0 取消")
+                    yield event.plain_result(
+                        "❌ 没有识别到有效账号，请重新发送（每行一个账号和密码），或发送 0 取消。\n" + ACCOUNT_FORMAT_TIP)
                     return
                 rate = self.cost_per_account
                 estimate = round(rate * len(pairs), 2)
@@ -882,7 +1253,7 @@ class StudyHelperPlugin(Star):
                     return
                 st["data"] = {"pairs": pairs, "invalid": invalid}
                 st["step"] = "batch_confirm"
-                st["ts"] = time.time()
+                self._touch_state(uid, st)
                 extra = f"（{len(invalid)} 行格式不对将忽略）" if invalid else ""
                 yield event.plain_result(
                     f"📋 共识别 {len(pairs)} 个有效账号{extra}\n"
@@ -896,7 +1267,7 @@ class StudyHelperPlugin(Star):
                 pairs = (st.get("data") or {}).get("pairs") or []
                 st["step"] = None
                 st["data"] = {}
-                st["ts"] = time.time()
+                self._touch_state(uid, st)
                 if not pairs:
                     yield event.plain_result("❌ 没有待提交的账号，请重新选择菜单。")
                     return
@@ -907,17 +1278,17 @@ class StudyHelperPlugin(Star):
                 submit_pairs = pairs
 
             elif step == "change_pwd":
-                parts = text.split(None, 1)
-                if len(parts) < 2 or not parts[0].strip() or not parts[1].strip():
-                    yield event.plain_result("❌ 格式不对，请发送：账号 新密码")
+                parsed, _invalid = parse_account_lines(text)
+                if len(parsed) != 1:
+                    yield event.plain_result("❌ 格式不对，请发送：账号 新密码（例如 13800001111 新密码456），输入 0 取消")
                     return
                 st["step"] = None
-                st["ts"] = time.time()
-                change_pwd = (parts[0].strip(), parts[1].strip())
+                self._touch_state(uid, st)
+                change_pwd = (parsed[0][0], parsed[0][1])
 
             elif str(step).startswith("admin_"):
                 if not self._is_admin(uid):
-                    self.states.pop(uid, None)
+                    self._clear_state(uid)
                     yield event.plain_result("⛔ 仅管理员可用。")
                     return
                 data_state = st.get("data") or {}
@@ -929,7 +1300,7 @@ class StudyHelperPlugin(Star):
                         yield event.plain_result("❌ QQ 号格式不对，请重新输入，或输入 0 取消")
                         return
                     st["step"] = None
-                    st["ts"] = time.time()
+                    self._touch_state(uid, st)
                     admin_action = ("auth", target)
 
                 elif step == "admin_auth_select":
@@ -940,11 +1311,11 @@ class StudyHelperPlugin(Star):
                             target = uids[idx - 1]
                     if target is not None:
                         st["step"] = None
-                        st["ts"] = time.time()
+                        self._touch_state(uid, st)
                         admin_action = ("auth", target)
                     elif self._qq_re.fullmatch(text):
                         st["step"] = None
-                        st["ts"] = time.time()
+                        self._touch_state(uid, st)
                         admin_action = ("auth", text)
                     else:
                         yield event.plain_result(
@@ -959,7 +1330,7 @@ class StudyHelperPlugin(Star):
                     target = uids[int(text) - 1]
                     if step == "admin_revoke_select":
                         st["step"] = None
-                        st["ts"] = time.time()
+                        self._touch_state(uid, st)
                         admin_action = ("revoke", target)
                     else:
                         all_data = await self._load_all()
@@ -969,7 +1340,7 @@ class StudyHelperPlugin(Star):
                             return
                         data_state["uid"] = target
                         st["data"] = data_state
-                        st["ts"] = time.time()
+                        self._touch_state(uid, st)
                         cur_text = self._fmt(target_user.get("credits"))
                         if step == "admin_set_select":
                             st["step"] = "admin_set_value"
@@ -990,7 +1361,7 @@ class StudyHelperPlugin(Star):
                     target = data_state.get("uid")
                     if not target:
                         st["step"] = None
-                        st["ts"] = time.time()
+                        self._touch_state(uid, st)
                         yield event.plain_result("❌ 未选择用户，请重新操作")
                         return
                     try:
@@ -1009,14 +1380,14 @@ class StudyHelperPlugin(Star):
                             return
                         op = "add" if step == "admin_add_value" else "sub"
                     st["step"] = None
-                    st["ts"] = time.time()
+                    self._touch_state(uid, st)
                     admin_action = ("credit", op, target, amount)
 
         if overview_page is not None:
             async with self._lock:
                 user = await self._user(uid)
                 if not self._allowed(uid, user):
-                    self.states.pop(uid, None)
+                    self._clear_state(uid)
                     yield event.plain_result(self._deny_msg(uid))
                     return
             text_page, page, total_pages = await self._format_overview(uid, user, overview_page)
@@ -1027,7 +1398,7 @@ class StudyHelperPlugin(Star):
                 cur = self._get_state(uid)
                 if cur:
                     cur["step"] = None
-                    cur["ts"] = time.time()
+                    self._touch_state(uid, cur)
             yield event.plain_result(text_page)
             return
 
@@ -1055,7 +1426,7 @@ class StudyHelperPlugin(Star):
     # ------------------------------------------------------------ 快捷命令
     @filter.regex(r"^学习提交(?:\s+.*)?$")
     async def cmd_submit(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         text = (event.message_str or "").strip()
         arg = text[len("学习提交"):].strip()
         pairs = None
@@ -1066,13 +1437,13 @@ class StudyHelperPlugin(Star):
                 return
             if not arg:
                 self._set_state(uid, menu="main", step="submit_one")
-                yield event.plain_result("📝 请输入「账号 密码」（例如 13800001111 密码123），输入 0 取消")
+                yield event.plain_result(SUBMIT_ONE_PROMPT)
                 return
             parsed, _invalid = parse_account_lines(arg)
             if not parsed:
-                yield event.plain_result("❌ 格式不对，请发送：学习提交 账号 密码")
+                yield event.plain_result("❌ 格式不对，请发送：学习提交 账号 密码（支持空格、----、|、#、:、逗号等分隔）")
                 return
-            self.states.pop(uid, None)
+            self._clear_state(uid)
             err = self._credit_check(user, len(parsed))
             if err:
                 yield event.plain_result(err)
@@ -1086,7 +1457,7 @@ class StudyHelperPlugin(Star):
 
     @filter.regex(r"(?s)^学习批量(?:\s+.*)?$")
     async def cmd_batch(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         text = (event.message_str or "").strip()
         arg = text[len("学习批量"):].strip()
         async with self._lock:
@@ -1096,11 +1467,11 @@ class StudyHelperPlugin(Star):
                 return
             if not arg:
                 self._set_state(uid, menu="main", step="batch_input")
-                yield event.plain_result("📋 请发送账号列表，每行一个「账号 密码」，可一次发多行，输入 0 取消")
+                yield event.plain_result(BATCH_INPUT_PROMPT)
                 return
             pairs, invalid = parse_account_lines(arg)
             if not pairs:
-                yield event.plain_result("❌ 没有识别到有效账号，每行一个「账号 密码」。")
+                yield event.plain_result("❌ 没有识别到有效账号，请每行发送一个账号和密码（支持空格、Tab、逗号、----、|、#、: 等分隔）。")
                 return
             rate = self.cost_per_account
             estimate = round(rate * len(pairs), 2)
@@ -1119,7 +1490,7 @@ class StudyHelperPlugin(Star):
 
     @filter.regex(r"^学习改密(?:\s+.*)?$")
     async def cmd_change_pwd(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         text = (event.message_str or "").strip()
         arg = text[len("学习改密"):].strip()
         async with self._lock:
@@ -1129,18 +1500,18 @@ class StudyHelperPlugin(Star):
                 return
             if not arg:
                 self._set_state(uid, menu="main", step="change_pwd")
-                yield event.plain_result("🔑 请输入「账号 新密码」（例如 13800001111 新密码456），输入 0 取消")
+                yield event.plain_result(CHANGE_PWD_PROMPT)
                 return
-            parts = arg.split(None, 1)
-            if len(parts) < 2 or not parts[1].strip():
-                yield event.plain_result("❌ 格式：学习改密 账号 新密码")
+            parsed, _invalid = parse_account_lines(arg)
+            if len(parsed) != 1:
+                yield event.plain_result("❌ 格式：学习改密 账号 新密码（支持空格、----、|、#、:、逗号等分隔）")
                 return
-            self.states.pop(uid, None)
-        yield event.plain_result(await self._do_change_password(uid, parts[0].strip(), parts[1].strip()))
+            self._clear_state(uid)
+        yield event.plain_result(await self._do_change_password(uid, parsed[0][0], parsed[0][1]))
 
     @filter.regex(r"^学习查询(?:\s+.*)?$")
     async def cmd_query(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         text = (event.message_str or "").strip()
         arg = text[len("学习查询"):].strip()
         async with self._lock:
@@ -1159,7 +1530,7 @@ class StudyHelperPlugin(Star):
 
     @filter.regex(r"^学习积分$")
     async def cmd_credits(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         async with self._lock:
             user = await self._user(uid)
         if not self._allowed(uid, user):
@@ -1274,7 +1645,7 @@ class StudyHelperPlugin(Star):
 
     @filter.regex(r"^学习管理$")
     async def cmd_admin_menu(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         if not self._is_admin(uid):
             yield event.plain_result("⛔ 仅管理员可用。")
             return
@@ -1283,7 +1654,7 @@ class StudyHelperPlugin(Star):
 
     @filter.regex(r"^学习用户$")
     async def cmd_admin_users(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         if not self._is_admin(uid):
             yield event.plain_result("⛔ 仅管理员可用。")
             return
@@ -1298,7 +1669,7 @@ class StudyHelperPlugin(Star):
 
     @filter.regex(r"^学习授权(?:\s+.*)?$")
     async def cmd_admin_authorize(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         if not self._is_admin(uid):
             yield event.plain_result("⛔ 仅管理员可用。")
             return
@@ -1319,7 +1690,7 @@ class StudyHelperPlugin(Star):
 
     @filter.regex(r"^学习取消授权(?:\s+.*)?$")
     async def cmd_admin_revoke(self, event: AstrMessageEvent):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         if not self._is_admin(uid):
             yield event.plain_result("⛔ 仅管理员可用。")
             return
@@ -1331,7 +1702,7 @@ class StudyHelperPlugin(Star):
         yield event.plain_result(await self._admin_do_revoke(target))
 
     async def _admin_credit_op(self, event: AstrMessageEvent, op: str):
-        uid = str(event.get_sender_id())
+        uid = self._remember_event(event)
         if not self._is_admin(uid):
             yield event.plain_result("⛔ 仅管理员可用。")
             return
@@ -1371,4 +1742,9 @@ class StudyHelperPlugin(Star):
             yield result
 
     async def terminate(self):
+        for task in list(self._timeout_tasks.values()):
+            if task is not None and not task.done():
+                task.cancel()
+        self._timeout_tasks.clear()
         self.states.clear()
+        self._umo_map.clear()

@@ -1,7 +1,7 @@
 name: astrbot_plugin_study_helper
 display_name: 学习助手（全员培训）
-version: "1.5.0"
-desc: 通过机器人把培训账号提交到「学习助手」（Docker 网页版），带授权与积分计费，提交后自动核对账号密码并在聊天窗口提醒，支持单个/批量提交、修改账号密码、分页查询学习情况、查询指定账号学习情况（仅管理员可查全部）与积分余额
+version: "1.6.0"
+desc: 通过机器人把培训账号提交到「学习助手」（Docker 网页版），带授权与积分计费，提交后自动核对账号密码并在聊天窗口提醒，支持单个/批量提交（多格式自动识别）、修改账号密码、分页查询学习情况、查询指定账号学习情况（仅管理员可查全部）与积分余额，菜单超时自动退出并提醒
 short_desc: 学习助手账号提交（授权 + 积分）
 author: twh808
 repo: https://github.com/twh808/astrbot_plugin_study_helper
