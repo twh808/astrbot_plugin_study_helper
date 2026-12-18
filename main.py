@@ -29,7 +29,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.6.5"
+PLUGIN_VERSION = "1.6.8"
 KV_KEY = "study_helper_data_v1"
 STATUS_PAGE_SIZE = 20
 
@@ -66,17 +66,17 @@ QUERY_CMD_MODES = {
 }
 ACCOUNT_RE = re.compile(r"^[0-9A-Za-z_.@\-]{3,60}$")
 ACCOUNT_FORMAT_TIP = (
-    "支持空格/Tab、----、|，或「密码」两字分隔（13800001111密码Abc123）；"
+    "支持空格/Tab、----、|，或「账号1212密码123」「13800001111密码Abc123」；"
     "可带序号、引号、表头，一行多个用 & 连接"
 )
 SUBMIT_ONE_PROMPT = (
-    "📝 发送「账号 密码」（如 13800001111 密码123；支持空格/Tab、----、|、「密码」两字分隔），输入 0 取消"
+    "📝 发送账号密码（如 13800001111 密码123 或 账号1212密码123），输入 0 取消"
 )
 BATCH_INPUT_PROMPT = (
-    "📋 每行一个「账号 密码」，可多行粘贴（支持空格/Tab、----、|、「密码」两字分隔和 Excel 表头），输入 0 取消"
+    "📋 每行一个账号密码，可多行粘贴（支持空格/Tab、----、|、账号1212密码123 和 Excel 表头），输入 0 取消"
 )
 CHANGE_PWD_PROMPT = (
-    "🔑 发送「账号 新密码」（如 13800001111 新密码456；支持空格/Tab、----、|、「密码」两字分隔），输入 0 取消"
+    "🔑 发送「账号 新密码」（如 13800001111 新密码456），输入 0 取消"
 )
 
 
@@ -154,6 +154,7 @@ class StudyClient:
         body = {"text": text}
         if verify:
             body["verify"] = True
+            body["probe_learning"] = True
         resp = self._request("POST", "/api/accounts/text", json_body=body, timeout=timeout)
         data = self._json(resp)
         if resp.status_code != 200 or not data.get("ok"):
@@ -183,8 +184,11 @@ PWD_HEADER_KEYS = {"登录密码", "初始密码", "密码", "口令", "password
 _NUMBER_PREFIX_RE = re.compile(
     r"^\s*(?:\(\d{1,3}\)|（\d{1,3}）|\[\d{1,3}\]|【\d{1,3}】|\d{1,3}\s*[\.、\)）]|[①-⑳]|[-*•·–—]\s+)\s*")
 # 账号和密码中间用「密码」两字分隔：13800001111密码Abc123 / 13800001111 密码 Abc123
+# 也支持带「账号」前缀的 账号1212密码123 / 账号 1212 密码 123
 # 注意：13800001111 密码123 仍按「账号 + 密码(密码123)」处理，不拆分
 _PWD_MARK_RE = re.compile(
+    r"^(?:账号|帐号)[ \u3000]*(?P<pre_user>[0-9A-Za-z_.@\-]{3,60})[ \u3000]*密码[ \u3000]*(?P<pre_pwd>.+)$")
+_PWD_MARK_PLAIN_RE = re.compile(
     r"^(?P<user>[0-9A-Za-z_.@\-]{3,60})(?:"
     r"密码[ \u3000]*(?P<pwd1>.+)"
     r"|[ \u3000]+密码[ \u3000]+(?P<pwd2>.+)"
@@ -277,12 +281,18 @@ def _valid_account(user: str) -> bool:
 
 
 def _match_pwd_marker(text: str):
-    """解析「账号密码Abc123」或「账号 密码 Abc123」形式，返回 (账号, 密码) 或 None。"""
-    m = _PWD_MARK_RE.fullmatch(str(text or "").strip())
-    if not m:
-        return None
-    user = _clean_cell(m.group("user"))
-    pwd = _clean_cell(m.group("pwd1") or m.group("pwd2") or "")
+    """解析「账号密码Abc123」「账号 密码 Abc123」「账号1212密码123」形式。"""
+    raw = str(text or "").strip()
+    m = _PWD_MARK_RE.fullmatch(raw)
+    if m:
+        user = _clean_cell(m.group("pre_user"))
+        pwd = _clean_cell(m.group("pre_pwd") or "")
+    else:
+        m = _PWD_MARK_PLAIN_RE.fullmatch(raw)
+        if not m:
+            return None
+        user = _clean_cell(m.group("user"))
+        pwd = _clean_cell(m.group("pwd1") or m.group("pwd2") or "")
     if _valid_account(user) and pwd:
         return user, pwd
     return None
@@ -381,7 +391,7 @@ def parse_account_lines(text: str):
     """自动识别常见账号密码格式。返回 (pairs, invalid_lines)；重复账号只保留第一条。
 
     支持：账号 密码（空格/Tab/全角空格）、账号----密码、账号|密码、
-          账号密码Abc123 / 账号 密码 Abc123（「密码」两字作分隔）；
+          账号密码Abc123 / 账号1212密码123 / 账号 1212 密码 123（「密码」两字作分隔）；
           带序号/项目符号、带引号或括号；一行多个用 & 分隔；
           带表头的 Excel 粘贴（Tab 或空格分隔，按表头定位账号/密码列，可含序号等多余列）。
     # # : ： , ， ; ； = 等字符不作为分隔符，避免密码里包含这些字符时误判。
@@ -970,6 +980,35 @@ class StudyHelperPlugin(Star):
                 lines.append(line_of(r))
         if skipped:
             lines.append(f"⏭️ 已在学习列表中跳过：{len(skipped)} 个（不扣积分）")
+        learn_items = [r for r in checked if r.get("ok") is True and r.get("learn_state")]
+        if learn_items:
+            learn_labels = {
+                "realname": "未实名认证", "not_approved": "学校未审核",
+                "wrong_identity": "账号身份不对", "started": "已开始学习",
+                "not_started": "尚未开始学习", "no_project": "未找到培训项目",
+                "no_session": "学习公社未建立会话", "unknown": "状态未确认",
+                "need_password": "需修改密码",
+            }
+            learn_icons = {"started": "✅", "not_started": "⏳", "unknown": "ℹ️"}
+            lines.append("📚 学习状态：")
+            if len(learn_items) <= 5:
+                for r in learn_items:
+                    st = str(r.get("learn_state") or "unknown")
+                    icon = learn_icons.get(st, "⚠️")
+                    text = str(r.get("learn_text") or learn_labels.get(st, "学习状态未确认"))
+                    lines.append(f"{icon} {r.get('username')}：{text}")
+            else:
+                groups: dict[str, list[dict]] = {}
+                for r in learn_items:
+                    groups.setdefault(str(r.get("learn_state") or "unknown"), []).append(r)
+                for st, arr in groups.items():
+                    icon = learn_icons.get(st, "⚠️")
+                    label = learn_labels.get(st, "学习状态未确认")
+                    names = "、".join(str(x.get("username")) for x in arr[:3])
+                    more = f" 等 {len(arr)} 个" if len(arr) > 3 else ""
+                    lines.append(f"{icon} {label}：{names}{more}")
+            if any(r.get("learn_state") == "realname" for r in learn_items):
+                lines.append("❗ 未实名认证账号请到江西智慧教育平台「个人中心」完成实名认证后再重试")
         if any(r.get("ok") is False and r.get("state") != "sms_login" for r in checked):
             lines.append("❗ 密码不正确的账号请核对后发送「学习改密 账号 新密码」修改")
         if any(r.get("state") == "sms_login" for r in checked):
