@@ -29,7 +29,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-PLUGIN_VERSION = "1.6.8"
+PLUGIN_VERSION = "1.6.9"
 KV_KEY = "study_helper_data_v1"
 STATUS_PAGE_SIZE = 20
 
@@ -663,15 +663,15 @@ class StudyHelperPlugin(Star):
             return f"{sec / 60:.1f} 分钟"
         return f"{int(round(sec))} 秒"
 
-    def _timeout_notice_text(self) -> str:
-        return (f"⏰ 学习助手操作超时（超过 {self._timeout_desc()}未操作），已自动退出当前对话。\n"
-                "需要继续请重新发送「学习」打开主菜单（管理员发送「学习管理」打开管理面板）。")
+    def _timeout_notice_text(self, menu: str = "") -> str:
+        cmd = "学习管理" if menu == "admin" else "学习"
+        return f"⏰ 操作超时（{self._timeout_desc()}），已自动退出。发送「{cmd}」重新打开。"
 
-    async def _send_timeout_notice(self, umo: str):
+    async def _send_timeout_notice(self, umo: str, menu: str = ""):
         if not umo:
             return
         try:
-            result = self.context.send_message(umo, MessageChain().message(self._timeout_notice_text()))
+            result = self.context.send_message(umo, MessageChain().message(self._timeout_notice_text(menu)))
             if inspect.isawaitable(result):
                 await result
         except Exception as exc:  # noqa: BLE001
@@ -705,7 +705,7 @@ class StudyHelperPlugin(Star):
         if task is asyncio.current_task():
             self._timeout_tasks.pop(uid, None)
         if active and umo:
-            await self._send_timeout_notice(umo)
+            await self._send_timeout_notice(umo, st.get("menu") or "")
 
     def _get_state(self, uid: str, event: AstrMessageEvent | None = None) -> dict | None:
         if event is not None:
@@ -716,10 +716,11 @@ class StudyHelperPlugin(Star):
         if time.time() - st.get("ts", 0) > self.menu_timeout:
             active = bool(st.get("menu") or st.get("step"))
             umo = st.get("umo") or self._umo_map.get(uid) or ""
+            menu = st.get("menu") or ""
             self._clear_state(uid)
             if active and umo:
                 try:
-                    asyncio.get_running_loop().create_task(self._send_timeout_notice(umo))
+                    asyncio.get_running_loop().create_task(self._send_timeout_notice(umo, menu))
                 except RuntimeError:
                     pass
             return None
